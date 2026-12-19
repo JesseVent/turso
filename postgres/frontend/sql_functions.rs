@@ -42,6 +42,7 @@ use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::namespace::acl::lookup_explicit_namespace;
+use crate::plpgsql::ReturnedRow;
 use crate::schema_state;
 use crate::typer::PgTyper;
 
@@ -74,10 +75,18 @@ pub(crate) struct Definition {
     pub(crate) volatility: FunctionVolatility,
     /// The body as written.
     pub(crate) source: String,
+    body: Body,
+    pub(crate) hints: FunctionPlannerHints,
+}
+
+/// The body of a function, by its language, in the form that tursopg runs.
+#[derive(Debug, Clone)]
+enum Body {
     /// For a function in SQL, the body, with `$n` wherever it reads parameter n by number or
     /// name. The typer adds the casts to the parameter and return types.
-    body: FunctionBody,
-    pub(crate) hints: FunctionPlannerHints,
+    Sql(ast::Expr),
+    /// For a trigger function in PL/pgSQL, the row that the compiled body returns.
+    Trigger(ReturnedRow),
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -795,16 +804,25 @@ impl Definition {
     /// trigger function in PL/pgSQL, which has no expression to put in place of a call.
     pub(crate) fn sql_body(&self) -> Option<&ast::Expr> {
         match &self.body {
-            FunctionBody::Sql(body) => Some(body),
-            FunctionBody::Plpgsql(_) => None,
+            Body::Sql(body) => Some(body),
+            Body::Trigger(_) => None,
+        }
+    }
+
+    /// The row that the compiled body of a trigger function returns. None for a function in
+    /// SQL.
+    pub(crate) fn trigger_body(&self) -> Option<ReturnedRow> {
+        match self.body {
+            Body::Sql(_) => None,
+            Body::Trigger(returned) => Some(returned),
         }
     }
 
     /// `pg_proc.prolang`.
     pub(crate) fn language(&self) -> Oid {
         match self.body {
-            FunctionBody::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
-            FunctionBody::Plpgsql(_) => crate::type_catalog::plpgsql_language_oid(),
+            Body::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
+            Body::Trigger(_) => crate::type_catalog::plpgsql_language_oid(),
         }
     }
 
@@ -856,12 +874,11 @@ impl Definition {
             "a function has one type for each parameter"
         );
         let body = match body {
-            FunctionBody::Sql(body) => FunctionBody::Sql(numbered_parameters(body, &parameters)?),
+            FunctionBody::Sql(body) => Body::Sql(numbered_parameters(body, &parameters)?),
             FunctionBody::Plpgsql(function)
                 if return_type == TRIGGEROID && parameters.is_empty() =>
             {
-                crate::plpgsql::check_trigger_function(&function)?;
-                FunctionBody::Plpgsql(function)
+                Body::Trigger(crate::plpgsql::compile_trigger_function(&function)?)
             }
             // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
             // of the functions table has another one.
