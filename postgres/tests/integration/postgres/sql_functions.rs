@@ -101,6 +101,7 @@ fn a_statement_that_changes_no_object_lets_another_connection_commit() {
             "DROP TYPE IF EXISTS missing",
             "DROP DOMAIN IF EXISTS missing",
             "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'",
+            "DROP TRIGGER IF EXISTS missing ON t",
         ] {
             other
                 .execute(sql)
@@ -124,6 +125,7 @@ fn a_statement_that_changes_no_object_starts_no_snapshot_in_a_block() {
         "DROP FUNCTION IF EXISTS missing()",
         "DROP TYPE IF EXISTS missing",
         "DROP DOMAIN IF EXISTS missing",
+        "DROP TRIGGER IF EXISTS missing ON t",
     ] {
         for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
             let db = TempDatabase::builder().build();

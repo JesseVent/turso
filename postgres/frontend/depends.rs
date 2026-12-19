@@ -28,6 +28,8 @@
 //! | array type | its element type | `i` |
 //! | domain | its base type | `n` |
 //! | function | its schema, the types of its parameters and result | `n` |
+//! | trigger | its function | `n` |
+//! | trigger | its table | `a` |
 //!
 //! A stored expression also depends on what it uses ([`ExpressionUses`]):
 //! the types, functions, operators and relations, with `n`, and the columns
@@ -51,7 +53,7 @@ use turso_core::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgOperator, PgPolicy,
-    PgProc, PgRewrite, PgType,
+    PgProc, PgRewrite, PgTrigger, PgType,
 };
 
 use std::sync::Arc;
@@ -174,6 +176,10 @@ impl ObjectAddress {
 
     pub(crate) fn function(oid: Oid) -> Self {
         Self::whole(i64::from(PgProc::OID), oid)
+    }
+
+    pub(crate) fn trigger(oid: Oid) -> Self {
+        Self::whole(i64::from(PgTrigger::OID), oid)
     }
 
     fn operator(oid: i64) -> Self {
@@ -796,6 +802,15 @@ pub(crate) fn object_description(
                     &session,
                     typing_oid(oid).ok_or_else(missing)?
                 )?
+            ))
+        }
+        PgTrigger::OID => {
+            let (class, trigger, _) =
+                crate::triggers::trigger_by_oid(&state.classes, oid).ok_or_else(missing)?;
+            Ok(format!(
+                "trigger {} on {}",
+                trigger.name,
+                relation_description(conn, state, class.oid)?
             ))
         }
         PgPolicy::OID => {
