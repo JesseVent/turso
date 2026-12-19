@@ -8780,9 +8780,10 @@ pub enum FunctionBody {
     /// selects, as written. It has no cast to the return type: the typer
     /// checks it against the return type.
     Sql(ast::Expr),
-    /// The body of a function in PL/pgSQL. tursopg defines only trigger
-    /// functions in PL/pgSQL, which PostgreSQL runs only as triggers.
-    Plpgsql,
+    /// The body of a function in PL/pgSQL, as the tree that the PL/pgSQL
+    /// compiler of PostgreSQL gives for the function. tursopg defines only
+    /// trigger functions in PL/pgSQL, which PostgreSQL runs only as triggers.
+    Plpgsql(Box<pg_query::protobuf::PLpgSqlFunction>),
 }
 
 /// What CREATE FUNCTION says about how the planner may treat a function.
@@ -8839,7 +8840,8 @@ impl FunctionVolatility {
 /// None if the statement is another kind. Errors for a function that
 /// tursopg cannot define: a function in the SQL language, whose body is one
 /// SELECT of one expression without FROM, can be inlined where it is called,
-/// and a trigger function in PL/pgSQL can return NEW, OLD or NULL.
+/// and a trigger function in PL/pgSQL must compile. The frontend checks the
+/// statements of the body of a trigger function.
 fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
@@ -8848,7 +8850,7 @@ fn try_extract_create_function(
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    crate::create_function::check_create_function(create, sql)?;
+    let plpgsql_function = crate::create_function::check_create_function(create, sql)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
@@ -8878,7 +8880,10 @@ fn try_extract_create_function(
             "an uppercase letter in the function or schema name of CREATE FUNCTION",
         ));
     }
-    let definition = function_definition(create)?;
+    let definition = function_definition(create, || {
+        plpgsql_function
+            .ok_or_else(|| ParseError::internal_error("a PL/pgSQL function that did not compile"))
+    })?;
     Ok(Some(PgCreateFunctionStmt {
         schema,
         name,
@@ -8903,15 +8908,20 @@ pub fn parse_function_definition(sql: &str) -> Result<(String, FunctionDefinitio
     let name = extract_key_columns(&create.funcname)?
         .pop()
         .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
-    Ok((name, function_definition(create)?))
+    Ok((
+        name,
+        function_definition(create, || crate::plpgsql::compile(sql))?,
+    ))
 }
 
-/// What `create` defines. Gives an internal error for a part of the
-/// statement that it cannot read. For the statement of a user,
+/// What `create` defines. `compile_plpgsql` gives the tree of the PL/pgSQL
+/// compiler for a function in PL/pgSQL. Gives an internal error for a part
+/// of the statement that it cannot read. For the statement of a user,
 /// [`crate::create_function::check_create_function`] reports such a part
 /// first, with the error of PostgreSQL.
 fn function_definition(
     create: &pg_query::protobuf::CreateFunctionStmt,
+    compile_plpgsql: impl FnOnce() -> Result<pg_query::protobuf::PLpgSqlFunction, ParseError>,
 ) -> Result<FunctionDefinition, ParseError> {
     use pg_query::protobuf::node::Node;
 
@@ -8973,7 +8983,7 @@ fn function_definition(
     }
     let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
     let body = if is_plpgsql {
-        FunctionBody::Plpgsql
+        FunctionBody::Plpgsql(Box::new(compile_plpgsql()?))
     } else {
         FunctionBody::Sql(translator.translate_function_body(&source)?)
     };

@@ -31,6 +31,7 @@ mod node_text;
 mod node_tree;
 mod oids;
 mod open;
+mod plpgsql;
 mod policies;
 mod refusal;
 mod roles;

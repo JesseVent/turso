@@ -699,7 +699,17 @@ impl SqlFunction {
                          definition of function {defined_name} with {defined_count} parameters"
                     )));
                 }
-                Definition::of_stored_types(parsed, argument_types, return_type)
+                // CREATE FUNCTION accepted the statement, so only a damaged
+                // row has a definition that fails, such as a body that the
+                // PL/pgSQL compiler refuses.
+                Definition::of_stored_types(parsed, argument_types, return_type).map_err(|error| {
+                    match error {
+                        LimboError::Corrupt(_) => error,
+                        error => LimboError::Corrupt(format!(
+                            "the stored definition of function {name} cannot be read: {error}"
+                        )),
+                    }
+                })
             })?;
         Ok(Self {
             oid,
@@ -786,7 +796,7 @@ impl Definition {
     pub(crate) fn sql_body(&self) -> Option<&ast::Expr> {
         match &self.body {
             FunctionBody::Sql(body) => Some(body),
-            FunctionBody::Plpgsql => None,
+            FunctionBody::Plpgsql(_) => None,
         }
     }
 
@@ -794,12 +804,13 @@ impl Definition {
     pub(crate) fn language(&self) -> Oid {
         match self.body {
             FunctionBody::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
-            FunctionBody::Plpgsql => crate::type_catalog::plpgsql_language_oid(),
+            FunctionBody::Plpgsql(_) => crate::type_catalog::plpgsql_language_oid(),
         }
     }
 
-    /// Checks a CREATE FUNCTION definition, looks up its types with `typer`, and numbers the
-    /// parameters that the body reads by name.
+    /// Checks the definition `parsed` of a CREATE FUNCTION statement, looks up its types with
+    /// `typer`, and numbers the parameters that the body of a function in SQL reads by name. The
+    /// body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
     fn new(parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
         let argument_types = parsed
             .parameters
@@ -808,7 +819,7 @@ impl Definition {
             .collect::<turso_core::Result<Vec<Oid>>>()?;
         let return_type = type_oids(typer, std::slice::from_ref(&parsed.return_type))?[0];
         // PostgreSQL defines any function in PL/pgSQL, and tursopg only a trigger function.
-        if matches!(parsed.body, FunctionBody::Plpgsql) && return_type != TRIGGEROID {
+        if matches!(parsed.body, FunctionBody::Plpgsql(_)) && return_type != TRIGGEROID {
             return Err(not_supported(
                 "a PL/pgSQL function that does not return trigger",
             ));
@@ -846,12 +857,15 @@ impl Definition {
         );
         let body = match body {
             FunctionBody::Sql(body) => FunctionBody::Sql(numbered_parameters(body, &parameters)?),
-            FunctionBody::Plpgsql if return_type == TRIGGEROID && parameters.is_empty() => {
-                FunctionBody::Plpgsql
+            FunctionBody::Plpgsql(function)
+                if return_type == TRIGGEROID && parameters.is_empty() =>
+            {
+                crate::plpgsql::check_trigger_function(&function)?;
+                FunctionBody::Plpgsql(function)
             }
             // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
             // of the functions table has another one.
-            FunctionBody::Plpgsql => {
+            FunctionBody::Plpgsql(_) => {
                 return Err(LimboError::Corrupt(
                     "the stored definition of a function is in PL/pgSQL, and the function is \
                      not a trigger function"
