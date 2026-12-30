@@ -1,5 +1,5 @@
 //! User types: the `pg_type` and `pg_enum` rows that CREATE TYPE, CREATE DOMAIN
-//! and DROP TYPE write. The frontend parses the statement again, checks it and
+//! and DROP TYPE write. The frontend's catalog checks the statement and
 //! emits the bytecode that writes the rows. [`TypeCatalog`] keeps the same rows in
 //! memory for the typer. Each write changes it through a [`CatalogApply`], so a
 //! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
@@ -30,7 +30,7 @@ use turso_pg_parser::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
+use turso_pg_parser::type_stmt::{PgDomainElement, PgTypeName, PgTypeStmt};
 
 use crate::attributes::ColumnNumbers;
 use crate::catalog_columns::PrintedRow;
@@ -633,11 +633,11 @@ fn array_type_name(name: &str) -> String {
     format!("_{}", &name[..end])
 }
 
-/// Emits the bytecode of a user type statement. `sql` is the source text.
+/// Emits the bytecode of a user type statement.
 pub(crate) fn emit_type_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    sql: &str,
+    stmt: &PgTypeStmt,
 ) -> turso_core::Result<()> {
     assert_eq!(
         ctx.database_id, MAIN_DB_ID,
@@ -650,16 +650,16 @@ pub(crate) fn emit_type_statement(
             None,
         )
     })?;
-    match parse_type_statement(sql).map_err(sql_parse_error)? {
+    match stmt {
         PgTypeStmt::CreateEnum { name, labels } => {
-            emit_create_enum(program, ctx, state, &name, &labels)
+            emit_create_enum(program, ctx, state, name, labels)
         }
         PgTypeStmt::DropType {
             names,
             if_exists,
             cascade,
             domain,
-        } => emit_drop_types(program, ctx, state, &names, if_exists, cascade, domain),
+        } => emit_drop_types(program, ctx, state, names, *if_exists, *cascade, *domain),
         PgTypeStmt::CreateDomain {
             name,
             base,
@@ -667,7 +667,7 @@ pub(crate) fn emit_type_statement(
             collate,
             elements,
         } => emit_create_domain(
-            program, ctx, state, &name, &base, &base_text, collate, &elements,
+            program, ctx, state, name, base, base_text, *collate, elements,
         ),
         PgTypeStmt::AddEnumValue {
             name,
@@ -678,15 +678,15 @@ pub(crate) fn emit_type_statement(
             program,
             ctx,
             state,
-            &name,
-            &label,
+            name,
+            label,
             neighbor
                 .as_ref()
                 .map(|(label, after)| (label.as_str(), *after)),
-            if_not_exists,
+            *if_not_exists,
         ),
         PgTypeStmt::RenameEnumValue { name, old, new } => {
-            emit_rename_enum_value(program, ctx, state, &name, &old, &new)
+            emit_rename_enum_value(program, ctx, state, name, old, new)
         }
     }
 }

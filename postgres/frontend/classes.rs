@@ -69,6 +69,7 @@ use crate::attributes::{self, AttrNumber, AttributeKey, ColumnNumbers, ColumnRef
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_columns::PrintedRow;
+use crate::catalog_statement::CatalogStatement;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_stored_value, CatalogWriter, RowRegs};
 use crate::depends::{
@@ -1120,7 +1121,10 @@ impl Catalog for PostgresCatalog {
                 return function_catalog::emit_drop_function(program, ctx, drop)
             }
             CatalogCmd::DialectCatalog(statement) => {
-                return crate::user_types::emit_type_statement(program, ctx, statement.sql)
+                return statement
+                    .parsed::<CatalogStatement>()
+                    .expect("the frontend makes each statement for its catalog")
+                    .emit(program, ctx)
             }
             // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {

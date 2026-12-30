@@ -9,6 +9,7 @@ use crate::catalog::{self, PostgresDialect, BUILTIN_SCHEMA_NAMES};
 use crate::catalog_functions::{
     parse_regclass, regclass_oid_of_text, regtype_oid_of_text, RegClassInput,
 };
+use crate::catalog_statement::CatalogStatement;
 use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
@@ -51,7 +52,7 @@ use turso_pg_parser::translator::{
     PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PgTruncateStmt,
     PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
-use turso_pg_parser::type_stmt::PgTypeStmt;
+use turso_pg_parser::type_stmt::{PgTypeName, PgTypeStmt};
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
@@ -1713,16 +1714,12 @@ impl DeferredOperation {
                                 None,
                             ));
                         }
-                        // CREATE DOMAIN stores its DEFAULT and CHECKs as text, so their names are
-                        // resolved in the statement, as in CREATE TABLE.
-                        let sql = Cow::Borrowed(stmt.sql.as_str());
-                        let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
-                        let (sql, parse_result) =
-                            crate::user_types::qualify_stored_type_names(conn, sql, parse_result)?;
-                        let (sql, _) = resolve_reg_constants(conn, sql, parse_result)?;
-                        vec![ast_statement(ast::Stmt::DialectCatalog {
-                            sql: sql.into_owned(),
-                        })]
+                        let stmt = match &stmt.stmt {
+                            PgTypeStmt::CreateDomain { .. } => create_domain(conn, &stmt.sql)?,
+                            _ => CatalogStatement::Type(stmt.stmt.clone())
+                                .into_stmt(stmt.sql.clone()),
+                        };
+                        vec![ast_statement(stmt)]
                     }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
@@ -3000,6 +2997,21 @@ fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<(
     check_schema_privilege(conn, &schema, ast::Privilege::Create)
 }
 
+/// The engine's statement for the CREATE DOMAIN statement `sql`. The domain stores its DEFAULT and
+/// CHECKs as text, so their names are resolved in the statement, as in CREATE TABLE.
+// FIXME(pg-stored-text): the names are resolved before core compiles the statement, so they can be
+// from an older schema than the one that the catalog writes. PostgreSQL stores the analyzed
+// expression in typdefaultbin and conbin. When the catalog stores that, it resolves the names.
+fn create_domain(conn: &Arc<Connection>, sql: &str) -> Result<ast::Stmt> {
+    let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
+    let (sql, parse_result) =
+        crate::user_types::qualify_stored_type_names(conn, Cow::Borrowed(sql), parse_result)?;
+    let (sql, parse_result) = resolve_reg_constants(conn, sql, parse_result)?;
+    let stmt = turso_pg_parser::type_stmt::type_statement_of(&sql, &parse_result)
+        .map_err(sql_parse_error)?;
+    Ok(CatalogStatement::Type(stmt).into_stmt(sql.into_owned()))
+}
+
 /// Fails unless the current role has CREATE on the new type's schema.
 /// DROP and ALTER check ownership when they find the type.
 fn check_type_statement_privileges(conn: &Connection, stmt: &PgTypeStmt) -> Result<()> {
@@ -3940,13 +3952,23 @@ impl SchemaObject {
                 if_exists: false,
                 seq_name: relation_name(schema, name),
             }),
-            SchemaObject::Type(name) => DeferredCommand::Ast(ast::Stmt::DialectCatalog {
-                sql: format!(
+            SchemaObject::Type(name) => {
+                let drop = PgTypeStmt::DropType {
+                    names: vec![PgTypeName {
+                        schema: Some(schema.to_string()),
+                        name: name.clone(),
+                    }],
+                    if_exists: false,
+                    cascade: false,
+                    domain: false,
+                };
+                let sql = format!(
                     "DROP TYPE {}.{}",
                     turso_pg_parser::quote_identifier(schema),
                     turso_pg_parser::quote_identifier(name)
-                ),
-            }),
+                );
+                DeferredCommand::Ast(CatalogStatement::Type(drop).into_stmt(sql))
+            }
         }
     }
 }
