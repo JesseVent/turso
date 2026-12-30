@@ -8711,7 +8711,7 @@ pub fn frontend_stmt(
     if let Some(stmt) = try_extract_drop_schema(parse_result) {
         return Ok(Some(FrontendStmt::DropSchema(stmt)));
     }
-    if let Some(stmt) = try_extract_drop_function(parse_result)? {
+    if let Some(stmt) = try_extract_drop_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::DropFunction(stmt)));
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
@@ -9013,6 +9013,8 @@ pub struct PgDropFunctionStmt {
     pub functions: Vec<PgFunctionTarget>,
     pub if_exists: bool,
     pub cascade: bool,
+    /// The statement's own text.
+    pub sql: String,
 }
 
 /// A function that DROP FUNCTION or COMMENT ON FUNCTION names.
@@ -9028,6 +9030,7 @@ pub struct PgFunctionTarget {
 
 /// Extracts a DROP FUNCTION statement.
 fn try_extract_drop_function(
+    sql: &str,
     parse_result: &ParseResult,
 ) -> Result<Option<PgDropFunctionStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -9054,6 +9057,7 @@ fn try_extract_drop_function(
         functions,
         if_exists: drop.missing_ok,
         cascade: drop.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32,
+        sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
     }))
 }
 

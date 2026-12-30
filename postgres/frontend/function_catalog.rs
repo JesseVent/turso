@@ -19,14 +19,10 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::{
-    CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
-    ProgramBuilder, Value,
-};
+use turso_core::{CatalogApply, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Value};
 use turso_pg_catalog::{CatalogTable as _, PgProc};
-use turso_pg_parser::errcodes::{
-    ERRCODE_DUPLICATE_FUNCTION, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_FUNCTION,
-};
+use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_parser::translator::{PgCreateFunctionStmt, PgDropFunctionStmt};
 
 use crate::catalog_writer::{CatalogWriter, RowRegs};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
@@ -38,7 +34,7 @@ use crate::schema_init::TableInit;
 use crate::schema_state::{
     change_schema_state, emit_catalog_apply, emit_function_catalog_apply, schema_state,
 };
-use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
+use crate::sql_functions::{check_create, check_drop, Definition, SqlFunction};
 
 const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
@@ -192,34 +188,16 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
     )
 }
 
-/// Emits the bytecode that stores the function of `CREATE [OR REPLACE]
-/// FUNCTION`. Fails when the schema of the function does not exist, and
-/// when a function has the name and the statement is without OR REPLACE.
-/// The frontend makes the other checks of the statement before it gives the
-/// statement to the engine.
+/// Checks `CREATE [OR REPLACE] FUNCTION` and emits the bytecode that stores the function.
 pub(crate) fn emit_create_function(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    create: &CreateFunction<'_>,
+    create: &PgCreateFunctionStmt,
 ) -> turso_core::Result<()> {
-    let namespace = function_namespace(ctx.connection, create.name)?;
-    let name = create.name.name.as_str();
-    let existing = schema_state(ctx.schema)
-        .and_then(|state| state.functions.get(namespace, name, create.argument_count))
-        .cloned();
+    let (namespace, existing, definition) = check_create(ctx, create)?;
+    let name = create.name.as_str();
     let writer = open_functions_writer(program, ctx.schema)?;
-    let definition = created_definition(ctx.connection, create.sql)?;
-    assert_eq!(
-        definition.parameters.len(),
-        create.argument_count,
-        "the statement of function {name} defines another number of parameters"
-    );
     match existing {
-        Some(_) if !create.or_replace => Err(sqlstate_error(
-            ERRCODE_DUPLICATE_FUNCTION,
-            format!("function \"{name}\" already exists with same argument types"),
-            None,
-        )),
         // The function keeps its oid, name, schema and owner.
         Some(function) => {
             let row = emit_seek_function(program, &writer, function.oid);
@@ -227,7 +205,7 @@ pub(crate) fn emit_create_function(
                 program,
                 &row,
                 &[SQL_COLUMN, PROARGTYPES_COLUMN, PRORETTYPE_COLUMN],
-                |program| emit_definition_columns(program, &row, create.sql, &definition),
+                |program| emit_definition_columns(program, &row, &create.sql, &definition),
             );
             // As ProcedureCreate does, the new definition replaces the dependencies.
             emit_delete_function_dependencies(program, ctx.schema, &[function.oid])?;
@@ -263,11 +241,11 @@ pub(crate) fn emit_create_function(
                 row.column(PRONAMESPACE_COLUMN),
             );
             program.emit_int(
-                i64::try_from(create.argument_count).expect("a function has few parameters"),
+                i64::try_from(definition.parameters.len()).expect("a function has few parameters"),
                 row.column(PRONARGS_COLUMN),
             );
             program.emit_int(owner.get(), row.column(PROOWNER_COLUMN));
-            emit_definition_columns(program, &row, create.sql, &definition);
+            emit_definition_columns(program, &row, &create.sql, &definition);
             writer.insert(program, &row);
             emit_function_dependencies(
                 program,
@@ -366,42 +344,16 @@ fn emit_definition_columns(
     );
 }
 
-/// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
-/// for a function that does not exist, unless `IF EXISTS` skips it. The
-/// frontend looks each function up and writes the types of its parameters
-/// into the statement, so each function of the statement has them.
-#[turso_macros::spec(
-    requires: drop.functions.iter().all(|signature| signature.argument_types.is_some())
-)]
+/// Checks `DROP FUNCTION` and emits the bytecode that deletes its functions. Returns whether the
+/// statement drops a function.
 pub(crate) fn emit_drop_function(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    drop: &DropFunction<'_>,
-) -> turso_core::Result<()> {
-    let mut oids = Vec::new();
-    for signature in drop.functions {
-        let namespace = function_namespace(ctx.connection, &signature.name)?;
-        let name = signature.name.name.as_str();
-        let argument_count = signature
-            .argument_types
-            .as_ref()
-            .expect("the frontend writes the parameter types of each function that it drops")
-            .len();
-        let function = schema_state(ctx.schema)
-            .and_then(|state| state.functions.get(namespace, name, argument_count));
-        match function {
-            Some(function) => oids.push(function.oid),
-            None if drop.if_exists => {}
-            None => {
-                return Err(sqlstate_error(
-                    ERRCODE_UNDEFINED_FUNCTION,
-                    format!("function {name} does not exist"),
-                    None,
-                ))
-            }
-        }
-    }
-    emit_delete_functions(program, ctx.schema, &oids)
+    drop: &PgDropFunctionStmt,
+) -> turso_core::Result<bool> {
+    let oids = check_drop(ctx, drop)?;
+    emit_delete_functions(program, ctx.schema, &oids)?;
+    Ok(!oids.is_empty())
 }
 
 /// Emits the bytecode that deletes the functions of schema `namespace`,
