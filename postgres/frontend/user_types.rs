@@ -633,12 +633,12 @@ fn array_type_name(name: &str) -> String {
     format!("_{}", &name[..end])
 }
 
-/// Emits the bytecode of a user type statement.
+/// Emits the bytecode of a user type statement. Returns whether the statement changes the catalog.
 pub(crate) fn emit_type_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     stmt: &PgTypeStmt,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<bool> {
     assert_eq!(
         ctx.database_id, MAIN_DB_ID,
         "a statement about a type changes the main database"
@@ -652,14 +652,16 @@ pub(crate) fn emit_type_statement(
     })?;
     match stmt {
         PgTypeStmt::CreateEnum { name, labels } => {
-            emit_create_enum(program, ctx, state, name, labels)
+            emit_create_enum(program, ctx, state, name, labels)?
         }
         PgTypeStmt::DropType {
             names,
             if_exists,
             cascade,
             domain,
-        } => emit_drop_types(program, ctx, state, names, *if_exists, *cascade, *domain),
+        } => {
+            return emit_drop_types(program, ctx, state, names, *if_exists, *cascade, *domain);
+        }
         PgTypeStmt::CreateDomain {
             name,
             base,
@@ -668,27 +670,30 @@ pub(crate) fn emit_type_statement(
             elements,
         } => emit_create_domain(
             program, ctx, state, name, base, base_text, *collate, elements,
-        ),
+        )?,
         PgTypeStmt::AddEnumValue {
             name,
             label,
             neighbor,
             if_not_exists,
-        } => emit_add_enum_value(
-            program,
-            ctx,
-            state,
-            name,
-            label,
-            neighbor
-                .as_ref()
-                .map(|(label, after)| (label.as_str(), *after)),
-            *if_not_exists,
-        ),
+        } => {
+            return emit_add_enum_value(
+                program,
+                ctx,
+                state,
+                name,
+                label,
+                neighbor
+                    .as_ref()
+                    .map(|(label, after)| (label.as_str(), *after)),
+                *if_not_exists,
+            );
+        }
         PgTypeStmt::RenameEnumValue { name, old, new } => {
-            emit_rename_enum_value(program, ctx, state, name, old, new)
+            emit_rename_enum_value(program, ctx, state, name, old, new)?
         }
     }
+    Ok(true)
 }
 
 /// Port of `DefineEnum`.
@@ -1697,7 +1702,7 @@ fn emit_drop_types(
     if_exists: bool,
     cascade: bool,
     domain: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<bool> {
     let mut dropped: Vec<&StoredType> = Vec::new();
     for name in names {
         let Some(found) = find_type(ctx.connection, state, name, if_exists)? else {
@@ -1767,7 +1772,7 @@ fn emit_drop_types(
         check_no_dependents(ctx.connection, state, stored, cascade)?;
     }
     if dropped.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let types = open_writer::<PgType>(program, ctx.schema)?;
     let enums = open_writer::<PgEnum>(program, ctx.schema)?;
@@ -1794,7 +1799,7 @@ fn emit_drop_types(
         emit_delete_type_dependencies(program, ctx.schema, stored)?;
         emit_catalog_apply(program, TypeDropped { oid: stored.oid }, vec![]);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// ALTER TYPE ... ADD VALUE.
@@ -1806,14 +1811,14 @@ fn emit_add_enum_value(
     label: &str,
     neighbor: Option<(&str, bool)>,
     if_not_exists: bool,
-) -> turso_core::Result<()> {
+) -> turso_core::Result<bool> {
     let stored = find_enum_to_alter(ctx, state, name)?;
     check_label_length(label)?;
     let labels = state.types.labels(stored.oid);
     if labels.iter().any(|existing| existing.label == label) {
         // FIXME(pg-notice): PostgreSQL sends a "skipping" NOTICE. The frontend sends no notices.
         if if_not_exists {
-            return Ok(());
+            return Ok(false);
         }
         return Err(label_exists(label));
     }
@@ -1849,7 +1854,7 @@ fn emit_add_enum_value(
         },
         vec![oid_reg],
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Workaround: fails when an index key has this enum's type, or a domain over it.

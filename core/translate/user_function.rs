@@ -74,8 +74,17 @@ pub(super) fn translate_dialect_catalog(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let cmd = CatalogCmd::DialectCatalog(statement);
-    translate_function_cmd(&cmd, resolver, program, connection)
+    let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+    let changes_the_catalog = resolver.catalog.dialect.catalog().emit_dialect_statement(
+        program,
+        &cmd_context,
+        statement,
+    )?;
+    if changes_the_catalog {
+        program.begin_write_on_database(MAIN_DB_ID, resolver)?;
+        emit_schema_cookie(resolver, program);
+    }
+    Ok(())
 }
 
 /// Functions are objects of the main database, which the dialect's catalog

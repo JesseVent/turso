@@ -19,12 +19,13 @@ impl CatalogStatement {
         ast::Stmt::DialectCatalog(ast::DialectStatement::new(sql, self))
     }
 
-    /// Checks the statement and emits the bytecode that writes the catalog rows.
+    /// Checks the statement and emits the bytecode that writes the catalog rows. Returns whether
+    /// the statement changes the catalog.
     pub(crate) fn emit(
         &self,
         program: &mut ProgramBuilder,
         ctx: &CmdContext<'_>,
-    ) -> turso_core::Result<()> {
+    ) -> turso_core::Result<bool> {
         match self {
             Self::Type(stmt) => crate::user_types::emit_type_statement(program, ctx, stmt),
         }

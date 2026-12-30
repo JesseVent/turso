@@ -86,13 +86,19 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::DropFunction(_) => {
                 crate::bail_parse_error!("DROP FUNCTION is not supported")
             }
-            CatalogCmd::DialectCatalog(statement) => {
-                unreachable!(
-                    "SQLite writes no statement that only a dialect knows: {}",
-                    statement.sql()
-                )
-            }
         }
+    }
+
+    fn emit_dialect_statement(
+        &self,
+        _program: &mut ProgramBuilder,
+        _ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> Result<bool> {
+        unreachable!(
+            "SQLite writes no statement that only a dialect knows: {}",
+            statement.sql()
+        )
     }
 
     fn state_tables(&self) -> &'static [&'static str] {

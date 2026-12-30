@@ -40,6 +40,17 @@ pub trait Catalog: Send + Sync {
         cmd: &CatalogCmd<'_>,
     ) -> Result<()>;
 
+    /// Emits the bytecode of a statement about an object that only this catalog knows, such as
+    /// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`. Returns whether the statement
+    /// changes the catalog. `DROP TYPE IF EXISTS` of a missing type does not, so core takes no
+    /// write lock for it and keeps the schema cookie.
+    fn emit_dialect_statement(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        statement: &ast::DialectStatement,
+    ) -> Result<bool>;
+
     /// Emits the bytecode that stores what `statement` changes: roles,
     /// owners, privileges or policies. A catalog that stores none refuses
     /// `CREATE ROLE`, `DROP ROLE`, `GRANT role TO role`, `ALTER ... OWNER TO`,
@@ -465,9 +476,6 @@ pub enum CatalogCmd<'a> {
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
-    /// A statement about an object that only the dialect's catalog knows, such as PostgreSQL's
-    /// `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
-    DialectCatalog(&'a ast::DialectStatement),
 }
 
 /// A new table. The statement has already emitted the creation of its

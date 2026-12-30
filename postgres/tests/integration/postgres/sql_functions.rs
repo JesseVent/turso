@@ -82,6 +82,40 @@ fn a_rollback_undoes_the_change_of_a_function(db: TempDatabase) {
     assert_eq!(query(&conn, functions), [[Value::from_i64(0)]]);
 }
 
+/// A statement that changes no object of the catalog takes no write lock and does not change the
+/// schema cookie, so it completes next to an open transaction of another connection, and this
+/// transaction can commit.
+#[test]
+fn a_statement_that_changes_no_object_lets_another_connection_commit() {
+    let db = TempDatabase::builder().build();
+    let writer = db.connect_postgres();
+    let other = db.connect_postgres();
+    writer.execute("CREATE TABLE t (a int)").unwrap();
+    writer.execute("CREATE TYPE mood AS ENUM ('ok')").unwrap();
+
+    for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+        writer.execute("BEGIN").unwrap();
+        writer.execute(change).unwrap();
+        for sql in [
+            "DROP FUNCTION IF EXISTS missing()",
+            "DROP TYPE IF EXISTS missing",
+            "DROP DOMAIN IF EXISTS missing",
+            "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'",
+        ] {
+            other
+                .execute(sql)
+                .unwrap_or_else(|error| panic!("{sql} next to {change}: {error}"));
+        }
+        writer.execute("COMMIT").unwrap();
+    }
+
+    assert_eq!(query(&other, "SELECT a FROM t"), [[Value::from_i64(1)]]);
+    assert_eq!(
+        query(&other, "SELECT count(*) FROM u"),
+        [[Value::from_i64(0)]]
+    );
+}
+
 #[test]
 fn functions_are_stored_in_the_database_file() {
     let db = TempDatabase::builder().build();
