@@ -187,11 +187,16 @@ impl<'a> CatalogContext<'a> {
     /// needs, or None when no role needs it. As in PostgreSQL, a definition
     /// that is stored, such as the body of a view, needs none: it was checked
     /// when it was created, and PostgreSQL keeps the objects it names rather
-    /// than their names.
+    /// than their names. The body of a trigger that looks up its tables as a
+    /// statement does needs the USAGE of the role, because PostgreSQL runs a
+    /// trigger function with the privileges of the role that fires it.
     pub(super) fn lookup_usage_role(&self) -> Option<RoleId> {
-        self.usage_role
-            .get()
-            .filter(|_| self.database_scope.borrow().is_none())
+        self.usage_role.get().filter(|_| {
+            self.database_scope
+                .borrow()
+                .as_ref()
+                .is_none_or(|scope| self.looks_up_as_statement(scope))
+        })
     }
 
     /// Fails with `permission denied for schema` when the statement looks an
@@ -546,7 +551,11 @@ impl<'a> CatalogContext<'a> {
         // by fixSelectCb at attach.c:495), so a TEMP view resolves names the
         // same way a top-level query does, sqlite_schema included.
         if let Some(ctx) = self.database_scope.borrow().as_ref() {
-            if ctx.restricts_db_references() {
+            // FIXME(pg-search-path): When the body of a trigger looks up its
+            // tables as a statement does, it takes the search path that the
+            // statement that fires the trigger has when it is prepared.
+            // PostgreSQL takes the search path when the trigger fires.
+            if ctx.restricts_db_references() && !self.looks_up_as_statement(ctx) {
                 // The virtual tables of main are found from the namespaces of
                 // main only: an attached database's view or trigger sees its
                 // own database, as SQLite's fixer binds it there.
@@ -587,6 +596,18 @@ impl<'a> CatalogContext<'a> {
             }
             other => self.root_virtual_table(table_name).or(other),
         }
+    }
+
+    /// Whether the body of the trigger or the view of `scope` looks up its
+    /// tables as a statement of the session does (see
+    /// NameFacts::trigger_body_looks_up_tables_as_statement).
+    fn looks_up_as_statement(&self, scope: &DatabaseScopeContext) -> bool {
+        scope.kind == "trigger"
+            && self
+                .dialect
+                .facts()
+                .names
+                .trigger_body_looks_up_tables_as_statement
     }
 
     /// The root namespace of the main database when it has a virtual table

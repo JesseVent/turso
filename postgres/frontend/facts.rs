@@ -19,6 +19,7 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         row_id_names: &[turso_pg_parser::translator::ROW_ID_NAME],
         parenthesized_join_names_row_ids: false,
         binding_stops_at_first_error: true,
+        trigger_body_looks_up_tables_as_statement: true,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::FirstArmName,

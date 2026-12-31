@@ -70,6 +70,15 @@ pub struct NameFacts {
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
+
+    /// Whether the body of a trigger looks up a table as a statement of the session does: a name
+    /// without a qualifier by the search path, and each name with the USAGE checks of the role
+    /// that fires the trigger. If not, the body finds a table without a qualifier in the database
+    /// of the trigger, and checks no USAGE, as the body of a stored view. Example: a trigger on
+    /// `s.t` whose function reads `u` reads `public.u` in PostgreSQL with the default search
+    /// path, and reads `p.u` only when the role has USAGE on `p`. In SQLite, a trigger of an
+    /// attached database reads the `u` of that database.
+    pub trigger_body_looks_up_tables_as_statement: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -273,6 +282,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
+        trigger_body_looks_up_tables_as_statement: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
