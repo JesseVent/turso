@@ -83,6 +83,8 @@ pub struct TriggerBodyBuilder<'a> {
     /// because a return, a skip of the row or an error ended the code before
     /// it.
     ended: bool,
+    /// Whether the firing statement can go on with its row after the body.
+    keeps_row: bool,
     /// The variables of the body, in the order of their declaration. A
     /// [BodyVariable] is a place in this list.
     variables: Vec<Variable>,
@@ -175,6 +177,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             may_abort: false,
             first_open_cursor: 0,
             ended: false,
+            keeps_row: false,
             variables: Vec::new(),
         }))
     }
@@ -236,6 +239,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             may_abort: false,
             first_open_cursor: 0,
             ended: false,
+            keeps_row: false,
             variables: Vec::new(),
         });
         for (position, argument) in call.arguments.iter().enumerate() {
@@ -524,6 +528,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// NEW.
     pub fn append_return(&mut self) {
         self.assert_reachable();
+        self.keeps_row = true;
         // The halt of the end of a trigger program (see ProgramBuilder::epilogue).
         self.program.emit_insn(Insn::Halt {
             constraint_info: None,
@@ -1076,6 +1081,8 @@ impl<'a> TriggerBodyBuilder<'a> {
             inputs,
             assigned_new_columns,
             may_abort,
+            ended,
+            keeps_row,
             ..
         } = *self;
         program.epilogue(resolver.schema());
@@ -1083,6 +1090,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         // operation, so the body gives the flag of all its operations.
         Ok(CompiledTriggerBody {
             subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
+            keeps_row: keeps_row || !ended,
             reads: RowReads(inputs.reads),
             assigned_new_columns,
         })
@@ -1274,6 +1282,9 @@ fn scalar_destination(reg: usize) -> QueryDestination {
 /// columns of NEW that it assigns. Only [TriggerBodyBuilder::build] makes one.
 pub(super) struct CompiledTriggerBody {
     subprogram: BuiltSubprogram,
+    /// Whether the firing statement can go on with its row after the body. It
+    /// does not when each path of the body skips the row.
+    keeps_row: bool,
     /// The columns of NEW and OLD that the body reads: its inputs.
     reads: RowReads,
     /// The columns of NEW that the body assigns: its outputs.
@@ -1283,6 +1294,10 @@ pub(super) struct CompiledTriggerBody {
 impl CompiledTriggerBody {
     pub(super) fn subprogram(&self) -> &BuiltSubprogram {
         &self.subprogram
+    }
+
+    pub(super) fn keeps_row(&self) -> bool {
+        self.keeps_row
     }
 
     pub(super) fn into_subprogram(self) -> BuiltSubprogram {

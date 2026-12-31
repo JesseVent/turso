@@ -271,10 +271,12 @@ fn compile_body(
         .writes
         .refuses_triggers_that_change_their_own_work
         && !matches!(key.trigger.event, TriggerEvent::Insert)
+        && body.keeps_row()
         && function_call::writes_table(body.subprogram().program(), table)
     {
         return Err(crate::LimboError::NotSupported(format!(
-            "an UPDATE or DELETE trigger \"{}\" that writes its own table is not supported",
+            "an UPDATE or DELETE trigger \"{}\" that writes its own table and does not skip each \
+             row is not supported",
             key.trigger.name
         )));
     }

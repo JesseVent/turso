@@ -587,7 +587,8 @@ These are errors with SQLSTATE `0A000`:
   assignment, `IF`, `CASE`, `RAISE EXCEPTION`, `SELECT INTO`, `PERFORM`,
   `INSERT`, `UPDATE`, `DELETE`, `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - A trigger that fires itself, directly or through other triggers, and an
-  `UPDATE` or `DELETE` trigger that writes its own table. PostgreSQL fires the
+  `UPDATE` or `DELETE` trigger that writes its own table, unless it always
+  returns `NULL`. PostgreSQL fires the
   trigger again, and fails with `27000` when the trigger changed the row of
   the statement.
 - A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
