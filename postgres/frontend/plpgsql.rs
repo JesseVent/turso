@@ -47,6 +47,7 @@ use expression::{Expression, VariableRead};
 /// definition of the function keeps.
 #[derive(Debug, Clone)]
 pub(crate) struct TriggerFunction {
+    name: String,
     body: Vec<Statement>,
     /// The TG_ variables that the body assigns. The body keeps each in a
     /// variable, whose value is the value of the TG_ variable when the body
@@ -59,6 +60,7 @@ pub(crate) struct TriggerFunction {
 /// A function that a statement calls, in the form that tursopg runs.
 #[derive(Debug, Clone)]
 pub(crate) struct CalledFunction {
+    name: String,
     body: Vec<Statement>,
     /// The number of the datum of each parameter (see [Variable::dno]).
     parameters: Vec<i32>,
@@ -400,16 +402,14 @@ pub(crate) fn write_trigger_body(
         names: Vec::new(),
         found: None,
     };
-    declare_found(function.found, &mut scope, builder)?;
+    declare_found(&function.name, function.found, &mut scope, builder)?;
     for variable in &function.assigned_trigger_variables {
         let ty = variable_type(&variable.type_name, builder)?;
         let body_variable = builder.declare_variable(&variable.name, ty);
         let value = expression::trigger_variable_value(variable.promise, values)?;
         builder.append_variable_assignment(body_variable, value)?;
         let read = builder.variable(body_variable);
-        scope
-            .names
-            .push((vec![variable.name.clone()], read.clone()));
+        push_function_variable(&function.name, &variable.name, &read, &mut scope);
         scope.variables.push((variable.dno, body_variable, read));
     }
     write_statements(&function.body, &scope, builder)?;
@@ -464,7 +464,7 @@ pub(crate) fn write_function_body(
         names,
         found: None,
     };
-    declare_found(function.found, &mut scope, builder)?;
+    declare_found(&function.name, function.found, &mut scope, builder)?;
     if function.volatility != FunctionVolatility::Volatile {
         if let Some(command) = first_write(&function.body) {
             return Err(sqlstate_error(
@@ -487,6 +487,7 @@ pub(crate) fn write_function_body(
 /// Declares FOUND, whose datum has the number `found`, in `scope`. It is
 /// false when the body starts.
 fn declare_found(
+    function_name: &str,
     found: Option<i32>,
     scope: &mut BodyScope<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
@@ -498,10 +499,26 @@ fn declare_found(
     let variable = builder.declare_variable("found", ty);
     builder.append_variable_assignment(variable, boolean(false)?)?;
     let read = builder.variable(variable);
-    scope.names.push((vec!["found".to_string()], read.clone()));
+    push_function_variable(function_name, "found", &read, scope);
     scope.variables.push((dno, variable, read));
     scope.found = Some(variable);
     Ok(())
+}
+
+/// Adds to `scope` the names that read a variable that PL/pgSQL gives the
+/// function `function_name`, such as FOUND: PL/pgSQL finds it in a block with
+/// the name of the function as its label.
+fn push_function_variable(
+    function_name: &str,
+    name: &str,
+    read: &ast::Expr,
+    scope: &mut BodyScope<'_>,
+) {
+    let name = name.to_string();
+    scope.names.push((vec![name.clone()], read.clone()));
+    scope
+        .names
+        .push((vec![function_name.to_string(), name], read.clone()));
 }
 
 /// The constant `value`.
@@ -1066,18 +1083,23 @@ fn keep_old_row(trigger: &Trigger, builder: &mut TriggerBodyBuilder<'_>) -> Resu
 /// Compiles the trigger function whose tree of the PL/pgSQL compiler is
 /// `function`. Refuses a function whose body tursopg cannot run. The parser
 /// checks the parts of the CREATE FUNCTION statement around the body.
-pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<TriggerFunction> {
+pub(crate) fn compile_trigger_function(
+    name: &str,
+    function: &PLpgSqlFunction,
+) -> Result<TriggerFunction> {
     let block = function
         .action
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL function without a body".into()))?;
     let scope = Scope {
         function,
+        name,
         called: None,
         blocks: Vec::new(),
     };
     let body = compile_block(&scope, block)?;
     Ok(TriggerFunction {
+        name: name.to_string(),
         body: vec![Statement::Block(body)],
         assigned_trigger_variables: assigned_trigger_variables(function, block)?,
         found: found_of(function, block)?,
@@ -1135,8 +1157,8 @@ pub(crate) fn compile_called_function(
     );
     let scope = Scope {
         function,
+        name,
         called: Some(CalledScope {
-            name,
             parameters,
             returns_void,
         }),
@@ -1144,6 +1166,7 @@ pub(crate) fn compile_called_function(
     };
     let body = compile_block(&scope, block)?;
     Ok(CalledFunction {
+        name: name.to_string(),
         body: vec![Statement::Block(body)],
         parameters: function.fn_argvarnos.clone(),
         names: parameters
@@ -1246,6 +1269,9 @@ fn assigned_trigger_variables(
 #[derive(Clone)]
 struct Scope<'a> {
     function: &'a PLpgSqlFunction,
+    /// The name of the function. It is the label of the block that has the
+    /// parameters, FOUND and the TG_ variables.
+    name: &'a str,
     /// None for a trigger function.
     called: Option<CalledScope<'a>>,
     /// The blocks around the place, from the outermost: the label of each
@@ -1259,7 +1285,6 @@ struct Scope<'a> {
 /// the label.
 #[derive(Clone, Copy)]
 struct CalledScope<'a> {
-    name: &'a str,
     parameters: &'a [SqlFunctionParameter],
     returns_void: bool,
 }
@@ -1312,44 +1337,50 @@ impl<'a> Scope<'a> {
                 if let Some(dno) = self.declared(self.blocks.iter().rev(), name) {
                     return Some(VariableRead::Declared(dno));
                 }
-                // `$n` cannot be the name of a column, only of a parameter.
-                if let Some(number) = name.strip_prefix('$') {
-                    let number: usize = number.parse().ok()?;
-                    return self.parameter(|position, _| position + 1 == number);
-                }
-                if self.called.is_some() {
-                    if let Some(read) = self.parameter(|_, parameter| parameter == Some(name)) {
-                        return Some(read);
-                    }
-                }
-                if name == "found" {
-                    return Some(VariableRead::Declared(self.function.found_varno));
-                }
-                self.function
-                    .datums
-                    .iter()
-                    .find_map(|datum| match datum.node.as_ref()? {
-                        Datum::Var(variable)
-                            if variable.refname == *name
-                                && variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone =>
-                        {
-                            Some(VariableRead::Trigger(variable.dno, variable.promise()))
-                        }
-                        _ => None,
-                    })
+                self.read_of_function(name)
             }
             [label, name] => {
                 let labeled = self.blocks.iter().rev().filter(|(block, _)| block == label);
                 self.declared(labeled, name)
                     .map(VariableRead::Declared)
                     .or_else(|| {
-                        let called = self.called.as_ref()?;
-                        (called.name == label)
-                            .then(|| self.parameter(|_, parameter| parameter == Some(name)))?
+                        (self.name == label)
+                            .then(|| self.read_of_function(name))
+                            .flatten()
                     })
             }
             _ => None,
         }
+    }
+
+    /// What `name` reads outside all blocks: a parameter, FOUND or a TG_
+    /// variable.
+    fn read_of_function(&self, name: &str) -> Option<VariableRead> {
+        // `$n` cannot be the name of a column, only of a parameter.
+        if let Some(number) = name.strip_prefix('$') {
+            let number: usize = number.parse().ok()?;
+            return self.parameter(|position, _| position + 1 == number);
+        }
+        if self.called.is_some() {
+            if let Some(read) = self.parameter(|_, parameter| parameter == Some(name)) {
+                return Some(read);
+            }
+        }
+        if name == "found" {
+            return Some(VariableRead::Declared(self.function.found_varno));
+        }
+        self.function
+            .datums
+            .iter()
+            .find_map(|datum| match datum.node.as_ref()? {
+                Datum::Var(variable)
+                    if variable.refname == *name
+                        && variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone =>
+                {
+                    Some(VariableRead::Trigger(variable.dno, variable.promise()))
+                }
+                _ => None,
+            })
     }
 
     /// The datum of the variable named `name` that the first of `blocks`, a

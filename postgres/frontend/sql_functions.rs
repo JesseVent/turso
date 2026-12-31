@@ -894,7 +894,7 @@ impl Definition {
             FunctionBody::Plpgsql(function)
                 if return_type == TRIGGEROID && parameters.is_empty() =>
             {
-                Body::Trigger(crate::plpgsql::compile_trigger_function(&function)?)
+                Body::Trigger(crate::plpgsql::compile_trigger_function(name, &function)?)
             }
             FunctionBody::Plpgsql(function) => {
                 Body::Called(crate::plpgsql::compile_called_function(
