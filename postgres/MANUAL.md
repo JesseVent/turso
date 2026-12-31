@@ -486,6 +486,10 @@ declared `NOT NULL` fails with `22004` when it gets `NULL`, and a variable
 declared `CONSTANT` cannot be assigned. An expression reads `x` from the
 innermost block that declares it, and `outer.x` from the block with the
 label `outer`. A variable hides the TG_ variable of the same name.
+`x t.c%TYPE` gives `x` the type of the column `c` of the table `t`, with
+its type modifier, and `y x%TYPE` the type of the variable `x`. tursopg
+finds a table of `%TYPE` when it prepares the statement that fires the
+trigger, where PostgreSQL finds it when `CREATE FUNCTION` runs.
 
 A statement that fires the trigger fails with `0A000` when it is prepared
 for these assignments, for these conditions of `IF` and `CASE`, for these
@@ -523,8 +527,8 @@ These are errors with SQLSTATE `0A000`:
   and `RETURN NULL`.
 - A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
   with a modifier, such as `varchar(3)`, `numeric(5,2)` or `char`, which is
-  `char(1)`, and `COLLATE`. Also a variable of a type written with `%TYPE`,
-  of `record` or of a type that is not built in, such as a domain, a
+  `char(1)`, and `COLLATE`. Also a variable of `record` or of a type that
+  is not built in, such as a domain, a `%TYPE` of a name in quotes, a
   cursor, and a variable named `new` or `old`.
 - A `RAISE` of another level, such as `RAISE NOTICE`, because the server
   cannot send the notice. A `RAISE` of a condition, such as

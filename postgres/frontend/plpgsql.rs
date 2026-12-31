@@ -148,9 +148,7 @@ struct Variable {
     /// compiler. An expression or an assignment names the variable with it.
     dno: i32,
     name: String,
-    /// The name of the type of the variable in pg_catalog, as the PL/pgSQL
-    /// compiler gives it, such as int4 or _text.
-    type_name: String,
+    ty: VariableType,
     /// The value of the variable when the block starts. Without it, the
     /// variable is NULL.
     default: Option<Expression>,
@@ -223,6 +221,19 @@ pub(crate) struct TriggerValues<'a> {
     /// The name of the table in its schema.
     pub(crate) table_name: &'a str,
     pub(crate) schema_name: &'a str,
+}
+
+/// The type of a variable that a block declares.
+#[derive(Debug, Clone)]
+enum VariableType {
+    /// The type with this name in pg_catalog, as the PL/pgSQL compiler gives
+    /// it, such as int4 or _text.
+    Named(String),
+    /// `x%TYPE`: the type of the variable with this datum.
+    OfVariable(i32),
+    /// `t.c%TYPE`: the type of the column `column` of the table `table`,
+    /// whose name can have a schema.
+    OfColumn { table: Vec<String>, column: String },
 }
 
 /// What the statements of a trigger body read when tursopg writes them: the
@@ -408,7 +419,16 @@ fn write_block(
             Some(default) => Some(default.checked(&scope, builder.table())?),
             None => None,
         };
-        let ty = variable_type(&variable.type_name, builder)?;
+        let ty = match &variable.ty {
+            VariableType::Named(name) => variable_type(name, builder)?,
+            VariableType::OfVariable(dno) => {
+                let (_, read) = scope.variable(*dno);
+                builder
+                    .value_type(read.clone())?
+                    .expect("the PostgreSQL frontend types each value")
+            }
+            VariableType::OfColumn { table, column } => column_type(table, column, builder)?,
+        };
         let body_variable = builder.declare_variable(&variable.name, ty);
         if let Some(default) = default {
             builder.append_variable_assignment(body_variable, default)?;
@@ -432,6 +452,29 @@ fn variable_type(type_name: &str, builder: &mut TriggerBodyBuilder<'_>) -> Resul
         .map_err(sql_parse_error)?;
     Ok(builder
         .value_type(null)?
+        .expect("the PostgreSQL frontend types each value"))
+}
+
+/// The type of the column `column` of the table `table`, whose name can have
+/// a schema, as the typer of `builder` types a value. The body finds the
+/// table as a statement does, so a table without a schema is found by the
+/// search path.
+fn column_type(
+    table: &[String],
+    column: &str,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<ast::ValueType> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let table = table
+        .iter()
+        .map(|name| quote(name))
+        .collect::<Vec<_>>()
+        .join(".");
+    let query = turso_pg_parser::translator::PostgreSQLTranslator::new()
+        .translate_function_body(&format!("SELECT (SELECT {} FROM {table})", quote(column)))
+        .map_err(sql_parse_error)?;
+    Ok(builder
+        .value_type(query)?
         .expect("the PostgreSQL frontend types each value"))
 }
 
@@ -857,10 +900,18 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<Variable> {
         .datatype
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL variable without a type".into()))?;
-    // The compiler gives a %TYPE type, such as `t.a%TYPE`, only as text.
-    if datatype.typoid == 0 {
-        return Err(not_supported("a variable whose type is written with %TYPE"));
-    }
+    let ty = if datatype.typoid == 0 {
+        // The compiler gives a %TYPE type, such as `t.a%TYPE`, only as the
+        // text that the function writes.
+        type_of(scope, &datatype.typname).ok_or_else(|| {
+            not_supported(&format!(
+                "the type {}, which is not a variable or a column with %TYPE,",
+                datatype.typname
+            ))
+        })?
+    } else {
+        VariableType::Named(datatype.typname.clone())
+    };
     if variable.cursor_explicit_expr.is_some() || datatype.typname == "refcursor" {
         return Err(not_supported("a cursor"));
     }
@@ -871,10 +922,43 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<Variable> {
     Ok(Variable {
         dno,
         name: variable.refname.clone(),
-        type_name: datatype.typname.clone(),
+        ty,
         default,
         not_null: variable.notnull,
     })
+}
+
+/// The type that `text`, a type written with %TYPE such as `x%TYPE` or
+/// `t.c%TYPE`, names in `scope`. None for another text, such as a name in
+/// quotes, which this function does not read.
+fn type_of(scope: &Scope<'_>, text: &str) -> Option<VariableType> {
+    let names = text
+        .get(..text.len().checked_sub("%type".len())?)
+        .filter(|_| text[text.len() - "%type".len()..].eq_ignore_ascii_case("%type"))?;
+    let names: Vec<String> = names
+        .split('.')
+        .map(|name| {
+            let simple =
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            simple.then(|| name.to_ascii_lowercase())
+        })
+        .collect::<Option<_>>()?;
+    match names.as_slice() {
+        [_] => match scope.read(&names)? {
+            VariableRead::Declared(dno) => Some(VariableType::OfVariable(dno)),
+            VariableRead::Trigger(dno, _) => {
+                let variable = scope.variable(dno)?;
+                Some(VariableType::Named(
+                    variable.datatype.as_ref()?.typname.clone(),
+                ))
+            }
+        },
+        [table @ .., column] if (1..=2).contains(&table.len()) => Some(VariableType::OfColumn {
+            table: table.to_vec(),
+            column: column.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// Compiles `statements`, a list of statements in `scope`. Leaves out the
