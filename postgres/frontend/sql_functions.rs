@@ -609,6 +609,10 @@ pub(crate) fn find_named_function(
         None => None,
     };
     let namespaces = match &target.schema {
+        // CREATE FUNCTION refuses the built-in schemas, so they have no function of a user.
+        Some(name) if crate::catalog::BUILTIN_SCHEMA_NAMES.contains(&name.as_str()) => {
+            return Ok(None)
+        }
         // PostgreSQL does not report a missing schema for DROP FUNCTION IF EXISTS.
         Some(name) => match lookup_explicit_namespace(conn, name, if_exists)? {
             Some(namespace) => vec![namespace],
