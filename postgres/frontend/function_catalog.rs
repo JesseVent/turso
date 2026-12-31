@@ -282,11 +282,7 @@ fn emit_function_dependencies(
     definition: &Definition,
 ) -> turso_core::Result<()> {
     let address = ObjectAddress::function(oid);
-    let of_namespace = Dependency {
-        dependent: address,
-        referenced: ObjectAddress::namespace(crate::namespace::namespace_oid(namespace)),
-        kind: DependencyKind::Normal,
-    };
+    let of_namespace = Dependency::on_schema(address, namespace);
     let mut types: Vec<i64> = Vec::new();
     for ty in definition
         .argument_types
