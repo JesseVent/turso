@@ -728,6 +728,8 @@ impl<'a> Resolver<'a> {
             fork.run_as = Some(role);
             fork.role_is_not_superuser =
                 !self.catalog.dialect.role_is_superuser(self.schema(), role);
+            // The statement can still add to its list, so the body has its own.
+            fork.required_permissions = RequiredPermissions::default();
             if fork.role_is_not_superuser {
                 fork.required_permissions.start_recording();
             }

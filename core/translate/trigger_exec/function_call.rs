@@ -155,7 +155,7 @@ fn compile_body(resolver: &Resolver, call: &FunctionCall) -> Result<BuiltSubprog
         &settings,
         call,
         info.result,
-        function_settings,
+        &function_settings,
         depth,
     )?;
     // Each expression of a VOLATILE function reads what the statement wrote
@@ -173,7 +173,7 @@ fn compile_body(resolver: &Resolver, call: &FunctionCall) -> Result<BuiltSubprog
         })
     })?;
     builder.set_volatility(info.volatility);
-    let permissions = builder.take_own_permissions(resolver);
+    let permissions = builder.take_own_permissions(&function_settings);
     bodies
         .0
         .borrow_mut()

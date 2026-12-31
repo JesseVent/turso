@@ -195,7 +195,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         settings: &'a BodySettings,
         call: &FunctionCall,
         result: ast::DialectType,
-        function_settings: FunctionSettings,
+        function_settings: &FunctionSettings,
         depth: usize,
     ) -> Result<Box<Self>> {
         let mut program = new_program_builder(
@@ -213,8 +213,8 @@ impl<'a> TriggerBodyBuilder<'a> {
             },
         )?;
         program.prologue();
-        let body_resolver = resolver.fork_for_function(&function_settings, &settings.connection);
-        program.function_settings = Some(Box::new(function_settings));
+        let body_resolver = resolver.fork_for_function(function_settings, &settings.connection);
+        program.function_settings = Some(Box::new(function_settings.clone()));
         let parameter =
             |position: usize| NonZero::new(position + 1).expect("a parameter number starts at 1");
         let mut builder = Box::new(Self {
@@ -1056,17 +1056,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.program.function_volatility = Some(volatility);
     }
 
-    /// The privileges that the statements of the body recorded in a list of
-    /// their own. The body of a function has one when it runs as a role that
-    /// needs privileges, and the statement that calls it needs none.
+    /// The privileges that the body needs, when it is the body of a function
+    /// with its own role, which records them in its own list (see
+    /// [Resolver::fork_for_function]). Else none.
     pub(super) fn take_own_permissions(
         &self,
-        callers: &Resolver,
+        settings: &FunctionSettings,
     ) -> Vec<crate::security::permission::RelationPermissions> {
-        if callers.role_is_not_superuser {
-            return Vec::new();
+        match settings.run_as {
+            Some(_) => self.resolver.required_permissions.take(),
+            None => Vec::new(),
         }
-        self.resolver.required_permissions.take()
     }
 
     /// Ends the body. This function is not inlined, so that its values are not
