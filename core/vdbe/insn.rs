@@ -42,6 +42,32 @@ pub enum HaltAction {
     Ignore,
 }
 
+/// The registers from which `Insn::Halt` reads the texts of its error, in
+/// place of its static `description`. They are boxed, so that they do not
+/// make each instruction larger.
+#[derive(Debug, Clone)]
+pub struct HaltRegisters {
+    /// The register of the message, such as the message of a RAISE with an
+    /// expression.
+    pub message: u32,
+    /// The other parts of an error of a dialect, such as the error of a
+    /// trigger body of the dialect. The halt then raises a
+    /// `LimboError::Dialect`.
+    pub(crate) dialect: Option<DialectHalt>,
+}
+
+/// The parts of an error of a dialect that `Insn::Halt` reads, beside the
+/// message of [HaltRegisters].
+#[derive(Debug, Clone)]
+pub(crate) struct DialectHalt {
+    /// The code of the error.
+    pub(crate) code: &'static str,
+    /// The register of the text of the detail, or NULL.
+    pub(crate) detail: u32,
+    /// The register of the text of the hint, or NULL.
+    pub(crate) hint: u32,
+}
+
 impl HaltAction {
     /// The action of a halt that raises a plain error, or no error.
     pub const ABORT: Self = Self::Error(crate::error::ErrorAction::Abort);
@@ -1176,9 +1202,10 @@ pub enum Insn {
         /// What the halt does with its error. A halt without an error
         /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
         on_error: HaltAction,
-        /// If set, read the error description from this register instead of
-        /// the static `description` field (used by RAISE with expression messages).
-        description_reg: Option<u32>,
+        /// If set, read the texts of the error from these registers instead
+        /// of the static `description` field (used by RAISE with expression
+        /// messages, and by the errors of dialects).
+        description_reg: Option<Box<HaltRegisters>>,
     },
 
     /// Halt the program if P3 is null.

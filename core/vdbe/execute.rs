@@ -3691,11 +3691,29 @@ pub(super) fn op_halt(
     // If description_reg is set, read the error message from that register at runtime
     // (used by RAISE with expression-based error messages). Each statement
     // ends with a Halt, so the static description is borrowed, not copied.
-    let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
+    let desc = if let Some(registers) = description_reg {
+        let reg = registers.message as usize;
+        std::borrow::Cow::Owned(state.registers[reg].get_value().to_string())
     } else {
         std::borrow::Cow::Borrowed(description.as_str())
     };
+    if let Some(registers) = description_reg {
+        if let Some(dialect) = &registers.dialect {
+            let text = |reg: u32| match state.registers[reg as usize].get_value() {
+                Value::Null => None,
+                value => Some(value.to_string()),
+            };
+            let error = crate::error::DialectError {
+                code: dialect.code,
+                message: desc.into_owned(),
+                detail: text(dialect.detail),
+                hint: text(dialect.hint),
+            };
+            // As halt() does for each error that undoes the statement.
+            vtab_rollback_all(connection)?;
+            return Err(LimboError::Dialect(Box::new(error)).into());
+        }
+    }
     halt(
         program,
         state,

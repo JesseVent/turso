@@ -884,7 +884,9 @@ fn insn_to_row(
                 description_reg,
                 ..
             } => {
-                let p3 = description_reg.unwrap_or(0) as i64;
+                let p3 = description_reg
+                    .as_ref()
+                    .map_or(0, |registers| registers.message) as i64;
                 (
                     "Halt",
                     *err_code as i64,

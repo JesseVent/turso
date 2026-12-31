@@ -2,4 +2,6 @@
 //! the trigger fires for a row. A dialect writes the bodies of its triggers
 //! with it (see [crate::Dialect::compile_trigger_body]).
 
-pub use crate::translate::trigger_exec::TriggerBodyBuilder;
+pub use crate::translate::trigger_exec::{
+    BodyError, ErrorField, IfNull, TextPart, TriggerBodyBuilder,
+};

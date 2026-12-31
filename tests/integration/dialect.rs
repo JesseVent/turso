@@ -9808,24 +9808,9 @@ impl Dialect for AssignsNewDialect {
         SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
         builder.append_new_row_assignment(
             &turso_core::ast::Name::exact("a".to_string()),
-            text_literal_7(),
+            expression("'7'"),
         )
     }
-}
-
-/// The expression `'7'`, a text literal.
-fn text_literal_7() -> Expr {
-    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
-    let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
-        panic!("a SELECT parses to a SELECT");
-    };
-    let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select else {
-        panic!("a plain SELECT");
-    };
-    let turso_core::ast::ResultColumn::Expr(expr, _) = columns.remove(0) else {
-        panic!("an expression column");
-    };
-    *expr
 }
 
 /// A typed database with `t(a INTEGER, b TEXT)` and an index on `a`, in [AssignsNewDialect].
@@ -9875,6 +9860,129 @@ fn typed_trigger_body_names_a_column_that_reads_new() {
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
+}
+
+/// The SQLite dialect, whose triggers run a body that the operations of the builder for errors
+/// write, in place of their commands. The PostgreSQL frontend writes these operations only with
+/// a typer, so SQL does not reach them without one. The body of the trigger `after_end` appends
+/// a statement after the end of its code.
+struct BodyOperationsDialect;
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for BodyOperationsDialect {
+    fn compile_trigger_body(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        use turso_core::trigger_body::{BodyError, ErrorField, IfNull, TextPart};
+        if trigger.name == "after_end" {
+            builder.append_skip_row();
+            return builder.append_statement(statement("INSERT INTO log VALUES ('never')"));
+        }
+        builder.append_statement(statement("INSERT INTO log VALUES ('before the error')"))?;
+        let missing = IfNull::Fail {
+            code: "XX002",
+            message: "b is NULL",
+        };
+        builder.append_error(BodyError {
+            code: "XX001",
+            texts: vec![
+                (
+                    ErrorField::Message,
+                    vec![
+                        TextPart::Fixed("a is ".to_string()),
+                        TextPart::Value(expression("NEW.a"), IfNull::Text("NULL")),
+                    ],
+                ),
+                (
+                    ErrorField::Hint,
+                    vec![TextPart::Value(expression("NEW.b"), missing)],
+                ),
+            ],
+        })
+    }
+}
+
+/// The expression of `SELECT <sql>`.
+fn expression(sql: &str) -> Expr {
+    let Stmt::Select(select) = *statement(&format!("SELECT {sql}")) else {
+        panic!("a SELECT parses to a SELECT");
+    };
+    let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select else {
+        panic!("a plain SELECT");
+    };
+    let turso_core::ast::ResultColumn::Expr(expr, _) = columns.remove(0) else {
+        panic!("an expression column");
+    };
+    *expr
+}
+
+/// The statement `sql`, as the SQLite parser reads it.
+fn statement(sql: &str) -> Box<Stmt> {
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(Cmd::Stmt(statement)) = parser.next_cmd().unwrap() else {
+        panic!("{sql} is a statement");
+    };
+    Box::new(statement)
+}
+
+/// A database in [BodyOperationsDialect] with the tables `t(a, b)` and `log(line)`, and the
+/// BEFORE INSERT trigger `trigger` on `t`.
+fn body_operations_db(path: &str, trigger: &str) -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, path, Arc::new(BodyOperationsDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a, b)").unwrap();
+    conn.execute("CREATE TABLE log (line)").unwrap();
+    conn.execute(format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON t BEGIN SELECT 1; END"
+    ))
+    .unwrap();
+    conn
+}
+
+/// Without a typer, an error of a trigger body shows each value as it is stored. A statement
+/// that fails with the error keeps none of its changes, also in a transaction that goes on after
+/// it.
+#[test]
+fn untyped_errors_of_a_trigger_body() {
+    let conn = body_operations_db("untyped-errors.db", "errors");
+    let error = |sql: &str| match conn.execute(sql) {
+        Err(LimboError::Dialect(error)) => (error.code, error.message, error.detail, error.hint),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let hint = |text: &str| Some(text.to_string());
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO log VALUES ('kept')").unwrap();
+    assert_eq!(
+        error("INSERT INTO t VALUES (0, 'z')"),
+        ("XX001", "a is 0".to_string(), None, hint("z"))
+    );
+    assert_eq!(
+        error("INSERT INTO t VALUES (NULL, 'z')"),
+        ("XX001", "a is NULL".to_string(), None, hint("z"))
+    );
+    assert_eq!(
+        error("INSERT INTO t VALUES (0, NULL)"),
+        ("XX002", "b is NULL".to_string(), None, None)
+    );
+    conn.execute("COMMIT").unwrap();
+    assert!(first_column(&conn, "SELECT a FROM t").is_empty());
+    assert_eq!(
+        first_column(&conn, "SELECT line FROM log"),
+        [Value::build_text("kept")]
+    );
+}
+
+#[test]
+#[should_panic(expected = "after the end of the code of its body")]
+fn an_operation_after_the_end_of_a_trigger_body_panics() {
+    let conn = body_operations_db("after-end.db", "after_end");
+    let _ = conn.execute("INSERT INTO t VALUES (1, 'x')");
 }
 
 /// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]

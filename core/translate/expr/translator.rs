@@ -2516,7 +2516,10 @@ fn translate_raise_expr(
                             err_code,
                             description: CompactString::default(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
-                            description_reg: Some(crate::vdbe::insn::to_u32(reg)),
+                            description_reg: Some(Box::new(crate::vdbe::insn::HaltRegisters {
+                                message: crate::vdbe::insn::to_u32(reg),
+                                dialect: None,
+                            })),
                         });
                     }
                 },

@@ -11,26 +11,34 @@
 //! Each operation of [TriggerBodyBuilder] adds code to the body. Its name and
 //! its comment say what the code does, not which statement of a trigger
 //! language uses it. An operation comes only with the change that needs it.
+//!
+//! The code that runs can end before the end of the body: a skip of the row
+//! or an error ends it. The builder remembers whether the code at the place
+//! of the next operation can run, and an operation at a place that no code
+//! reaches fails an assertion.
 
 use std::num::NonZero;
+
+use compact_str::CompactString;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
 use crate::dialect::{AssignKind, AssignTarget};
+use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::BindScope;
+use crate::translate::expr::{emit_output_text, BindScope};
 use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
 use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::Insn;
+use crate::vdbe::insn::{to_u32, DialectHalt, HaltAction, HaltRegisters, Insn};
 use crate::vdbe::CursorID;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
@@ -66,6 +74,9 @@ pub struct TriggerBodyBuilder<'a> {
     /// The cursors from here on can still be open: the next statement closes
     /// them.
     first_open_cursor: CursorID,
+    /// Whether the code at the place of the next operation does not run,
+    /// because a skip of the row or an error ended the code before it.
+    ended: bool,
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
@@ -155,6 +166,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             database,
             may_abort: false,
             first_open_cursor: 0,
+            ended: false,
         }))
     }
 
@@ -165,6 +177,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// firing statement does not count them. Fails for a statement other than
     /// INSERT, UPDATE, DELETE and SELECT.
     pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
+        self.assert_reachable();
         let changes_rows = self.prepare_statement(&mut statement)?;
         self.close_cursors();
         // The translation of an INSERT, UPDATE or DELETE sets the flag from
@@ -192,7 +205,154 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// as `RAISE(IGNORE)` does: the firing statement does not write, delete or
     /// count the row, and the later triggers of the row do not run.
     pub fn append_skip_row(&mut self) {
+        self.assert_reachable();
         self.program.emit_raise_ignore();
+        self.ended = true;
+    }
+
+    /// Appends the end of the body that raises `error`: the body stops, and
+    /// the firing statement fails with the error, which undoes the changes of
+    /// the statement. The body computes the texts of the error here, in their
+    /// order.
+    pub fn append_error(&mut self, error: BodyError) -> Result<()> {
+        self.assert_reachable();
+        let BodyError { code, texts } = error;
+        // A text that the error does not have stays NULL.
+        let message = self.program.alloc_registers(3);
+        let (detail, hint) = (message + 1, message + 2);
+        self.program.emit_null(message, Some(hint));
+        let mut fields = Vec::with_capacity(texts.len());
+        for (field, parts) in texts {
+            assert!(
+                !fields.contains(&field),
+                "an error of a trigger body has each text at most one time"
+            );
+            fields.push(field);
+            let dest = match field {
+                ErrorField::Message => message,
+                ErrorField::Detail => detail,
+                ErrorField::Hint => hint,
+            };
+            self.emit_error_text(parts, dest)?;
+        }
+        assert!(
+            fields.contains(&ErrorField::Message),
+            "an error of a trigger body has a message"
+        );
+        self.emit_dialect_halt(code, message, detail, hint);
+        self.may_abort = true;
+        self.ended = true;
+        Ok(())
+    }
+
+    /// Computes the text of `parts` into `dest`: the texts of the parts, one
+    /// after the other.
+    fn emit_error_text(&mut self, parts: Vec<TextPart>, dest: usize) -> Result<()> {
+        let count = parts.len();
+        let start = self.program.alloc_registers(count.max(1));
+        for (reg, part) in (start..).zip(parts) {
+            match part {
+                TextPart::Fixed(text) => self.program.emit_string8(text, reg),
+                TextPart::Value(value, if_null) => {
+                    self.emit_value_text(value, reg)?;
+                    let not_null = self.program.allocate_label();
+                    self.program.emit_insn(Insn::NotNull {
+                        reg,
+                        target_pc: not_null,
+                    });
+                    match if_null {
+                        IfNull::Text(text) => self.program.emit_string8(text.to_string(), reg),
+                        IfNull::Fail { code, message } => {
+                            let text = self.program.alloc_register();
+                            self.program.emit_string8(message.to_string(), text);
+                            let null = self.program.alloc_register();
+                            self.program.emit_null(null, None);
+                            self.emit_dialect_halt(code, text, null, null);
+                        }
+                    }
+                    self.program.preassign_label_to_next_insn(not_null);
+                }
+            }
+        }
+        if count == 0 {
+            self.program.emit_string8(String::new(), dest);
+            return Ok(());
+        }
+        self.program.emit_insn(Insn::Copy {
+            src_reg: start,
+            dst_reg: dest,
+            extra_amount: 0,
+        });
+        for reg in start + 1..start + count {
+            self.program.emit_insn(Insn::Concat {
+                lhs: dest,
+                rhs: reg,
+                dest,
+            });
+        }
+        Ok(())
+    }
+
+    /// Emits the halt that raises the error of the dialect with the code
+    /// `code`, whose message, detail and hint are in the registers `message`,
+    /// `detail` and `hint`. The detail and the hint are NULL when the error
+    /// does not have them. The halt can abort the statement (see
+    /// ProgramBuilder::halt_may_abort).
+    fn emit_dialect_halt(
+        &mut self,
+        code: &'static str,
+        message: usize,
+        detail: usize,
+        hint: usize,
+    ) {
+        self.program.emit_insn(Insn::Halt {
+            constraint_info: None,
+            err_code: SQLITE_ERROR,
+            description: CompactString::default(),
+            on_error: HaltAction::ABORT,
+            description_reg: Some(Box::new(HaltRegisters {
+                message: to_u32(message),
+                dialect: Some(DialectHalt {
+                    code,
+                    detail: to_u32(detail),
+                    hint: to_u32(hint),
+                }),
+            })),
+        });
+    }
+
+    /// Computes `value` into `dest` as text: the text that the output function
+    /// of its type gives, or NULL. A value without a type of the dialect is
+    /// shown as it is stored, as in the error of `RAISE` in SQLite.
+    fn emit_value_text(&mut self, mut value: ast::Expr, dest: usize) -> Result<()> {
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        self.program.set_may_abort(false);
+        let reg = self.program.alloc_register();
+        let resolver = &self.resolver;
+        let query = bind_query(
+            scalar_select(value, ast::Name::exact_str("text")),
+            resolver,
+            &mut self.program.binding(),
+            scalar_destination(reg),
+            self.connection,
+            &BindScope::default(),
+            false,
+        )?;
+        refuse_set_returning_call(&query.plan, "a text of an error of a trigger")?;
+        let value_type = query.plan.result_value_types();
+        compile_query(query, resolver, &mut self.program, self.connection)?;
+        let text = match value_type.as_deref() {
+            Some([ty]) => emit_output_text(&mut self.program, resolver, ty.ty.id, reg)?,
+            Some(types) => unreachable!("a query of one value has {} types", types.len()),
+            None => reg,
+        };
+        self.program.emit_insn(Insn::Copy {
+            src_reg: text,
+            dst_reg: dest,
+            extra_amount: 0,
+        });
+        self.may_abort |= self.program.may_abort();
+        Ok(())
     }
 
     /// Closes the b-tree cursors that the body opened before. The next
@@ -262,6 +422,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         column: &ast::Name,
         mut value: ast::Expr,
     ) -> Result<()> {
+        self.assert_reachable();
         let is_before = self.trigger.time == TriggerTime::Before;
         let has_new = TriggerRow::New.exists_for(&self.trigger.event);
         if !is_before || !has_new {
@@ -276,26 +437,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         }
         let parameter = self.inputs.param(TriggerRow::New, Some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
-        let select = ast::Select {
-            with: None,
-            body: ast::SelectBody {
-                select: ast::OneSelect::Select {
-                    distinctness: None,
-                    // A typed statement's result column needs a name. Nothing reads it.
-                    columns: vec![ast::ResultColumn::Expr(
-                        Box::new(value),
-                        Some(ast::As::ImplicitColumnName(column.clone())),
-                    )],
-                    from: None,
-                    where_clause: None,
-                    group_by: None,
-                    window_clause: vec![],
-                },
-                compounds: vec![],
-            },
-            order_by: vec![],
-            limit: None,
-        };
+        let select = scalar_select(value, column.clone());
         // The value is computed as a scalar subquery, so it can have
         // subqueries. As for a SELECT, the program builder records the
         // function calls and RAISE(ABORT) expressions that may abort.
@@ -344,6 +486,17 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.assigned_new_columns.set(index)?;
         self.may_abort |= self.program.may_abort();
         Ok(())
+    }
+
+    /// Asserts that the code at the place of the next operation runs. The
+    /// dialect writes no operation after the end of the code, because the
+    /// operation would not run.
+    fn assert_reachable(&self) {
+        assert!(
+            !self.ended,
+            "an operation of trigger \"{}\" after the end of the code of its body",
+            self.trigger.name
+        );
     }
 
     /// The rewrite of NEW and OLD in a statement or an expression of the body,
@@ -410,6 +563,50 @@ impl<'a> TriggerBodyBuilder<'a> {
     }
 }
 
+/// An error that a trigger body raises (see [TriggerBodyBuilder::append_error]).
+pub struct BodyError {
+    /// The code of the error, which the dialect defines.
+    pub code: &'static str,
+    /// The texts of the error, in the order in which the body computes them.
+    /// The message is one of them, and each field is there at most one time.
+    pub texts: Vec<(ErrorField, Vec<TextPart>)>,
+}
+
+/// A text of an error of a trigger body ([BodyError]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorField {
+    Message,
+    /// More about the error, apart from the message.
+    Detail,
+    /// What the user can do about the error.
+    Hint,
+}
+
+/// A part of a text of an error of a trigger body ([BodyError]). The text is
+/// the texts of its parts, one after the other.
+#[derive(Debug, Clone)]
+pub enum TextPart {
+    Fixed(String),
+    /// The text of the value of an expression, which the body computes when
+    /// it raises the error: the output function of the type of the value
+    /// writes it. `NEW.c` and `OLD.c` in the expression read the columns of
+    /// the rows of the trigger.
+    Value(ast::Expr, IfNull),
+}
+
+/// What a [TextPart::Value] whose value is NULL does.
+#[derive(Debug, Clone, Copy)]
+pub enum IfNull {
+    /// The part has this text.
+    Text(&'static str),
+    /// The body raises the error with this code and message in place of its
+    /// error, and does not compute the parts after this one.
+    Fail {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
 /// Compiles `select`, whose one column is a value that a trigger assigns to a column of NEW,
 /// into a new register. The typer converts the value to the type of `target`, as the dialect
 /// converts the value of an assignment to NEW. Example: `NEW.n := '7'` stores 7 in an int4
@@ -431,22 +628,51 @@ fn emit_typed_value(
         &BindScope::default(),
         true,
     )?;
-    // A set-returning call in a value, such as `generate_series(1, 3)`, gives the value one
-    // row for each row of the call, in a scan that the binding adds to the query. The column
-    // has one value: PostgreSQL gives NULL for no row, and fails for more than one row.
-    if let Plan::Select(plan) = &query.plan {
-        if !plan.joined_tables().is_empty() {
-            return Err(crate::LimboError::NotSupported(
-                "a set-returning function in a value that a trigger assigns to NEW is not supported"
-                    .to_string(),
-            ));
-        }
-    }
+    refuse_set_returning_call(&query.plan, "a value that a trigger assigns to NEW")?;
     resolver
         .typing
         .assign_query_value(&mut query.plan, target)?;
     compile_query(query, resolver, program, connection)?;
     Ok(reg)
+}
+
+/// Refuses a set-returning call, such as `generate_series(1, 3)`, in `plan`, the query of one
+/// value of a trigger body that `what` names. The call gives the value one row for each row of
+/// the call, in a scan that the binding adds to the query. The value has one row: PostgreSQL
+/// gives NULL for no row, and fails for more than one row.
+fn refuse_set_returning_call(plan: &Plan, what: &str) -> Result<()> {
+    if let Plan::Select(plan) = plan {
+        if !plan.joined_tables().is_empty() {
+            return Err(crate::LimboError::NotSupported(format!(
+                "a set-returning function in {what} is not supported"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The SELECT of `value` without FROM, whose one result column has the name
+/// `name`. A typed statement's result column needs a name. Nothing reads it.
+fn scalar_select(value: ast::Expr, name: ast::Name) -> ast::Select {
+    ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ast::ResultColumn::Expr(
+                    Box::new(value),
+                    Some(ast::As::ImplicitColumnName(name)),
+                )],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    }
 }
 
 /// The destination of a SELECT that computes one value into `reg`.
