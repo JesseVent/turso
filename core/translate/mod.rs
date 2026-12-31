@@ -172,13 +172,7 @@ pub fn translate(
     resolver.typing.finish_statement(&mut program.parameters)?;
     program.statement_times_at_compile = resolver.typing.clock_times();
 
-    let mut required_permissions = resolver.required_permissions.take();
-    required_permissions.extend(
-        resolver
-            .fork_shared
-            .trigger_bodies
-            .take_function_permissions(),
-    );
+    let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
         // EXPLAIN does not run the statement, so the statement cannot check
         // its privileges when it starts. As in PostgreSQL, a role may only

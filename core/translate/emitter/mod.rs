@@ -700,14 +700,25 @@ impl<'a> Resolver<'a> {
         namespace: NamespaceRef,
         trigger_name: String,
     ) -> Resolver<'a> {
-        let fork = self.fork();
+        let mut fork = self.fork();
         fork.body_names.take();
+        fork.start_permissions_of_body();
         *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
             namespace,
             kind: "trigger",
             object_name: trigger_name,
         });
         fork
+    }
+
+    /// Gives a body its own list of the privileges that it needs. Each
+    /// statement of the body checks its privileges when it runs, so the list
+    /// of the statement that runs the body does not have them.
+    fn start_permissions_of_body(&mut self) {
+        self.required_permissions = RequiredPermissions::default();
+        if self.role_is_not_superuser {
+            self.required_permissions.start_recording();
+        }
     }
 
     /// A fork that compiles the body of a function that has `settings`, which
@@ -720,6 +731,7 @@ impl<'a> Resolver<'a> {
         let mut fork = self.fork();
         // The body does not read the variables of the body that calls it.
         fork.body_names.take();
+        fork.start_permissions_of_body();
         if *settings == crate::dialect::FunctionSettings::default() {
             return fork;
         }
@@ -728,11 +740,7 @@ impl<'a> Resolver<'a> {
             fork.run_as = Some(role);
             fork.role_is_not_superuser =
                 !self.catalog.dialect.role_is_superuser(self.schema(), role);
-            // The statement can still add to its list, so the body has its own.
-            fork.required_permissions = RequiredPermissions::default();
-            if fork.role_is_not_superuser {
-                fork.required_permissions.start_recording();
-            }
+            fork.start_permissions_of_body();
         }
         if let Some(path) = &settings.search_path {
             fork.function_search_path = Some(path.namespaces.as_slice().into());

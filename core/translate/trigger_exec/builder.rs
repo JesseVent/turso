@@ -320,6 +320,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         // RAISE(ABORT) expressions that the program builder records itself.
         let is_select = matches!(*statement, ast::Stmt::Select(_));
         self.program.set_may_abort(!is_select);
+        let checks = PermissionChecks::start(&mut self.program, &self.resolver);
         translate_inner(
             statement,
             &mut self.resolver,
@@ -328,6 +329,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             "trigger subprogram",
             &BindScope::default(),
         )?;
+        checks.end(&mut self.program, &self.resolver);
         self.may_abort |= self.program.may_abort();
         if changes_rows {
             self.program.emit_insn(Insn::ResetCount);
@@ -374,6 +376,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.program.set_may_abort(changes_rows);
         self.program.result_columns.clear();
         let start = self.program.insns.len();
+        let checks = PermissionChecks::start(&mut self.program, &self.resolver);
         translate_inner(
             statement,
             &mut self.resolver,
@@ -382,6 +385,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             "trigger subprogram",
             &BindScope::default(),
         )?;
+        checks.end(&mut self.program, &self.resolver);
         self.may_abort |= self.program.may_abort();
         let types = result_value_types(&self.program.result_columns);
         let count = self.program.result_columns.len();
@@ -742,6 +746,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     fn emit_value_text(&mut self, mut value: ast::Expr, dest: usize) -> Result<()> {
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
         self.program.set_may_abort(false);
+        let checks = PermissionChecks::start(&mut self.program, &self.resolver);
         let reg = self.program.alloc_register();
         let resolver = &self.resolver;
         let query = bind_query(
@@ -756,6 +761,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         refuse_set_returning_call(&query.plan, "a text of an error of a trigger")?;
         let value_type = query.plan.result_value_types();
         compile_query(query, resolver, &mut self.program, self.connection)?;
+        checks.end(&mut self.program, resolver);
         let text = match value_type.as_deref() {
             Some([ty]) => emit_output_text(&mut self.program, resolver, ty.ty.id, reg)?,
             Some(types) => unreachable!("a query of one value has {} types", types.len()),
@@ -989,6 +995,9 @@ impl<'a> TriggerBodyBuilder<'a> {
             &BindScope::default(),
             false,
         )?;
+        // The value is not computed, so it needs no privilege. Example: a
+        // variable of the type `t.a%TYPE`.
+        self.resolver.required_permissions.take();
         Ok(match query.plan.result_value_types().as_deref() {
             Some([ty]) => Some(*ty),
             Some(types) => unreachable!("a query of one value has {} types", types.len()),
@@ -1058,19 +1067,6 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// Records the volatility of the function of the body in its program.
     pub(super) fn set_volatility(&mut self, volatility: crate::dialect::FunctionVolatility) {
         self.program.function_volatility = Some(volatility);
-    }
-
-    /// The privileges that the body needs, when it is the body of a function
-    /// with its own role, which records them in its own list (see
-    /// [Resolver::fork_for_function]). Else none.
-    pub(super) fn take_own_permissions(
-        &self,
-        settings: &FunctionSettings,
-    ) -> Vec<crate::security::permission::RelationPermissions> {
-        match settings.run_as {
-            Some(_) => self.resolver.required_permissions.take(),
-            None => Vec::new(),
-        }
     }
 
     /// Ends the body. This function is not inlined, so that its values are not
@@ -1202,6 +1198,46 @@ struct Variable {
     register: usize,
 }
 
+/// The checks of the privileges that a statement or an expression of a body
+/// needs. They run each time before its code. The translation finds the
+/// privileges, so the code comes first, and jumps to the checks and back.
+struct PermissionChecks(Option<CheckLabels>);
+
+struct CheckLabels {
+    checks: BranchOffset,
+    code: BranchOffset,
+}
+
+impl PermissionChecks {
+    /// Starts the code of the statement. A superuser needs no privilege, so
+    /// its code has no checks.
+    fn start(program: &mut ProgramBuilder, resolver: &Resolver) -> Self {
+        Self(resolver.role_is_not_superuser.then(|| {
+            let (checks, code) = (program.allocate_label(), program.allocate_label());
+            program.emit_insn(Insn::Goto { target_pc: checks });
+            program.preassign_label_to_next_insn(code);
+            CheckLabels { checks, code }
+        }))
+    }
+
+    /// Ends the code of the statement.
+    fn end(self, program: &mut ProgramBuilder, resolver: &Resolver) {
+        let Some(CheckLabels { checks, code }) = self.0 else {
+            return;
+        };
+        let end = program.allocate_label();
+        program.emit_insn(Insn::Goto { target_pc: end });
+        program.preassign_label_to_next_insn(checks);
+        for relation in resolver.required_permissions.take() {
+            program.emit_insn(Insn::CheckPermissions {
+                relation: Box::new(relation),
+            });
+        }
+        program.emit_insn(Insn::Goto { target_pc: code });
+        program.preassign_label_to_next_insn(end);
+    }
+}
+
 /// Compiles `select`, whose one column is a value of a trigger body that `what` names in an
 /// error, into a new register. `convert` converts the value in the plan of the query with the
 /// typer, as the dialect converts the value of an assignment to NEW or to a variable, or a
@@ -1216,6 +1252,7 @@ fn emit_typed_value(
 ) -> Result<usize> {
     let start = CodeStart::of(program);
     let reg = program.alloc_register();
+    let checks = PermissionChecks::start(program, resolver);
     // The typer converts the value, so the binding keeps an untyped literal,
     // as for the source of an INSERT.
     let mut query = bind_query(
@@ -1230,6 +1267,7 @@ fn emit_typed_value(
     refuse_set_returning_call(&query.plan, what)?;
     convert(&mut query.plan)?;
     compile_query(query, resolver, program, connection)?;
+    checks.end(program, resolver);
     check_function_calls(program, start)?;
     Ok(reg)
 }

@@ -347,3 +347,68 @@ test statement-keeps-its-own-checks-after-a-definer-call {
 expect error {
     permission denied for table mine
 }
+
+# A privilege is checked when the statement that needs it runs.
+test privilege-of-a-statement-that-does-not-run {
+    CREATE ROLE sdt_low;
+    CREATE TABLE secret (a int);
+    GRANT CREATE ON SCHEMA public TO sdt_low;
+    SET ROLE sdt_low;
+    CREATE FUNCTION as_low(n int) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN IF n > 0 THEN RETURN 1; END IF; RETURN (SELECT count(*) FROM secret); END $$;
+    CREATE FUNCTION as_caller(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF n > 0 THEN RETURN 2; END IF; DELETE FROM secret; RETURN 0; END $$;
+    SELECT as_caller(1);
+    RESET ROLE;
+    SELECT as_low(1);
+    SELECT as_low(0) WHERE false;
+    SELECT CASE WHEN false THEN as_low(0) ELSE 3 END;
+    SET ROLE sdt_low;
+    SELECT as_caller(0);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+test privilege-of-the-call-that-needs-it {
+    CREATE ROLE sds_low;
+    CREATE TABLE secret (a int);
+    GRANT CREATE ON SCHEMA public TO sds_low;
+    SET ROLE sds_low;
+    CREATE FUNCTION as_low(n int) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN IF n > 0 THEN RETURN n; END IF; RETURN (SELECT count(*) FROM secret); END $$;
+    RESET ROLE;
+    SELECT as_low(x) FROM (VALUES (2), (1)) v(x);
+    SELECT as_low(x) FROM (VALUES (2), (0)) v(x);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+# A %TYPE reads the type of a column, and not the table.
+test type-of-a-column-needs-no-privilege {
+    CREATE ROLE sdr_low;
+    CREATE TABLE secret (a int);
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v secret.a%TYPE := 4; BEGIN RETURN v; END $$;
+    SET ROLE sdr_low;
+    SELECT f();
+}
+expect {
+    4
+}
+
+test privilege-in-a-trigger-function {
+    CREATE ROLE sdq_low;
+    CREATE TABLE secret (a int);
+    CREATE TABLE t (a int);
+    GRANT INSERT, SELECT ON t TO sdq_low;
+    CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a > 5 THEN INSERT INTO secret VALUES (NEW.a); END IF; RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tr();
+    SET ROLE sdq_low;
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t;
+    INSERT INTO t VALUES (6);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}

@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use crate::ast;
 use crate::namespace::NamespaceRef;
 use crate::schema::BTreeTable;
-use crate::security::permission::RelationPermissions;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::subprogram::{emit_subprogram_call, BuiltSubprogram};
@@ -38,9 +37,6 @@ pub(super) struct FunctionBodies {
     being_compiled: Vec<ast::FunctionId>,
     /// Whether the statement that the resolver compiles now writes a table.
     statement_writes: bool,
-    /// The privileges that the bodies need and that the list of the statement
-    /// does not have (see [TriggerBodyBuilder::take_own_permissions]).
-    permissions: Vec<RelationPermissions>,
 }
 
 /// What the body of a function depends on: the call, and the role and the
@@ -173,13 +169,6 @@ fn compile_body(resolver: &Resolver, call: &FunctionCall) -> Result<BuiltSubprog
         })
     })?;
     builder.set_volatility(info.volatility);
-    let permissions = builder.take_own_permissions(&function_settings);
-    bodies
-        .0
-        .borrow_mut()
-        .functions
-        .permissions
-        .extend(permissions);
     builder.build().map(|body| body.into_subprogram())
 }
 
@@ -298,12 +287,6 @@ fn table_of(cursor: &CursorType) -> Option<String> {
 }
 
 impl TriggerBodies {
-    /// The privileges that the bodies of functions need and that the list of
-    /// the statement does not have.
-    pub(in crate::translate) fn take_function_permissions(&self) -> Vec<RelationPermissions> {
-        std::mem::take(&mut self.0.borrow_mut().functions.permissions)
-    }
-
     /// Runs `compile`, which compiles a statement that writes a table if
     /// `writes`, and gives its result.
     #[inline(always)]
