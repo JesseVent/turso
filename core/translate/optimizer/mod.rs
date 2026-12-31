@@ -4793,13 +4793,16 @@ impl Optimizable for ast::Expr {
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
                 // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
-                // checks fail only when a row needs the value.
+                // checks fail only when a row needs the value. An ExecParam reads a register
+                // that the program writes, as Expr::Register does: a variable of a trigger body
+                // changes when the body assigns it.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
                         | ast::Typed::CoerceToDomainValue { .. }
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
+                        | ast::Typed::ExecParam { .. }
                 ) && crate::translate::expr::typed_node_volatility(
                     typed,
                     resolver.catalog.typer(),
