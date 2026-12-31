@@ -44,6 +44,7 @@ use crate::functions::encode::{hex_decode, hex_encode};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::functions::session::TriggerRow;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::plpgsql::TriggerValues;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::SqlFunction;
 
@@ -77,6 +78,31 @@ impl PgTriggerData {
     /// The data of `trigger`, None for a trigger of `sqlite_schema`.
     pub(crate) fn of(trigger: &Trigger) -> Option<&Self> {
         trigger.catalog_data().downcast_ref()
+    }
+
+    /// The values of the TG_ variables of `trigger`, whose data this is, in
+    /// `schema`, the schema whose state has the trigger.
+    pub(crate) fn trigger_values<'a>(
+        &'a self,
+        trigger: &'a Trigger,
+        schema: &'a Schema,
+    ) -> Result<TriggerValues<'a>> {
+        let (class, _, _) = class_catalog(schema)
+            .and_then(|classes| trigger_by_oid(classes, self.oid))
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "the trigger {} of {} is on no table",
+                    self.oid,
+                    PgTrigger::NAME
+                ))
+            })?;
+        Ok(TriggerValues {
+            trigger,
+            arguments: &self.arguments,
+            table_oid: class.oid,
+            table_name: &class.relname,
+            schema_name: crate::catalog::schema_name_of(schema, class.relnamespace),
+        })
     }
 
     /// The trigger function of the trigger in `schema`, the schema whose
