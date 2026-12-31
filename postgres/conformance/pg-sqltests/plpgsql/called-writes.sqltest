@@ -1,0 +1,374 @@
+# INSERT, UPDATE and DELETE in functions in PL/pgSQL that a statement calls.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE item (id int PRIMARY KEY, name text, stock int);
+    CREATE TABLE log (id serial PRIMARY KEY, line text);
+    INSERT INTO item VALUES (1, 'pen', 5), (2, 'cup', 0);
+}
+
+@setup tables
+test insert-from-parameters {
+    CREATE FUNCTION add_item(p_id int, p_name text) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO item (id, name, stock) VALUES (p_id, p_name, 1);
+        RETURN p_id;
+    END $$;
+    SELECT add_item(3, 'hat');
+    SELECT id, name, stock FROM item ORDER BY id;
+}
+expect {
+    3
+    1|pen|5
+    2|cup|0
+    3|hat|1
+}
+
+@setup tables
+test update-and-delete {
+    CREATE FUNCTION sell(p_id int, n int) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        UPDATE item SET stock = stock - n WHERE id = p_id;
+        DELETE FROM item WHERE stock <= 0 AND item.id <> p_id;
+    END $$;
+    SELECT sell(1, 2);
+    SELECT id, stock FROM item;
+}
+expect {
+    
+    1|3
+}
+
+# A later statement of the body sees the rows of an earlier one.
+@setup tables
+test body-reads-its-own-writes {
+    CREATE FUNCTION f() RETURNS bigint LANGUAGE plpgsql AS $$
+    DECLARE
+        n bigint;
+    BEGIN
+        INSERT INTO item VALUES (10, 'a', 1), (11, 'b', 1);
+        SELECT count(*) INTO n FROM item;
+        DELETE FROM item WHERE id = 10;
+        RETURN n * 100 + (SELECT count(*) FROM item);
+    END $$;
+    SELECT f();
+}
+expect {
+    403
+}
+
+@setup tables
+test returning-into {
+    CREATE FUNCTION note(p text) RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE
+        new_id int;
+        old_stock int;
+    BEGIN
+        INSERT INTO log (line) VALUES (p) RETURNING id INTO new_id;
+        UPDATE item SET stock = stock + 10 WHERE id = 1 RETURNING stock - 10 INTO old_stock;
+        RETURN new_id * 100 + old_stock;
+    END $$;
+    SELECT note('a');
+    SELECT note('b');
+    SELECT id, line FROM log ORDER BY id;
+}
+expect {
+    105
+    215
+    1|a
+    2|b
+}
+
+@setup tables
+test returning-into-without-a-row {
+    CREATE FUNCTION f(p int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text := 'before';
+    BEGIN
+        DELETE FROM item WHERE id = p RETURNING name INTO v;
+        RETURN coalesce(v, 'none') || ' ' || FOUND;
+    END $$;
+    SELECT f(2);
+    SELECT f(2);
+}
+expect {
+    cup true
+    none false
+}
+
+@setup tables
+test returning-into-with-several-rows {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text;
+    BEGIN
+        UPDATE item SET stock = 1 RETURNING name INTO v;
+        RETURN v;
+    END $$;
+    SELECT f();
+}
+@sqlstate P0003
+expect error {
+    query returned more than one row
+}
+
+@setup tables
+test found-after-a-write {
+    CREATE FUNCTION f(p int) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        UPDATE item SET stock = 9 WHERE id = p;
+        IF NOT FOUND THEN
+            INSERT INTO item VALUES (p, 'new', 9);
+            RETURN 'inserted';
+        END IF;
+        RETURN 'updated';
+    END $$;
+    SELECT f(1);
+    SELECT f(5);
+    SELECT f(5);
+}
+expect {
+    updated
+    inserted
+    updated
+}
+
+@setup tables
+test upsert {
+    CREATE FUNCTION put(p_id int, p_name text) RETURNS boolean LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO item AS i (id, name, stock) VALUES (p_id, p_name, 0)
+        ON CONFLICT (id) DO UPDATE SET name = i.name || '>' || excluded.name || p_name;
+        INSERT INTO item (id, name) VALUES (p_id, 'x') ON CONFLICT DO NOTHING;
+        RETURN FOUND;
+    END $$;
+    SELECT put(1, 'ink');
+    SELECT put(7, 'bag');
+    SELECT id, name FROM item ORDER BY id;
+}
+expect {
+    f
+    f
+    1|pen>inkink
+    2|cup
+    7|bag
+}
+
+@setup tables
+test insert-select {
+    CREATE FUNCTION copy_low(limit_stock int) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log (line) SELECT i.name || limit_stock FROM item i WHERE i.stock < limit_stock ORDER BY i.id;
+    END $$;
+    SELECT copy_low(3);
+    SELECT line FROM log ORDER BY id;
+}
+expect {
+    
+    cup3
+}
+
+@setup tables
+test called-for-each-row {
+    CREATE FUNCTION note(p text) RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE
+        n int;
+    BEGIN
+        INSERT INTO log (line) VALUES (p) RETURNING id INTO n;
+        RETURN n;
+    END $$;
+    SELECT name, note(name) FROM item ORDER BY id;
+    SELECT count(*) FROM log;
+    UPDATE item SET stock = note('up ' || name) WHERE id = 1;
+    SELECT stock, line FROM item JOIN log ON log.id = item.stock;
+}
+expect {
+    pen|1
+    cup|2
+    2
+    3|up pen
+}
+
+# An error undoes each write of the statement, also those that the function
+# made before the error.
+@setup tables
+test error-undoes-the-writes {
+    CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log (line) VALUES ('row ' || n);
+        IF n = 2 THEN
+            RAISE EXCEPTION 'two';
+        END IF;
+        RETURN n;
+    END $$;
+    SELECT f(1);
+    SELECT f(id) FROM item ORDER BY id;
+}
+@sqlstate P0001
+expect error {
+    two
+}
+
+# The statement that fails in a transaction block undoes only itself.
+@setup tables
+test error-in-a-transaction {
+    CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log (line) VALUES ('row ' || n);
+        RETURN 10 / n;
+    END $$;
+    BEGIN;
+    SELECT f(5);
+    SAVEPOINT s;
+    SELECT f(x) FROM (VALUES (1), (0)) v(x);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup tables
+test rollback-undoes-the-writes {
+    CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM item; END $$;
+    BEGIN;
+    SELECT f() IS NULL;
+    SELECT count(*) FROM item;
+    ROLLBACK;
+    SELECT count(*) FROM item;
+}
+expect {
+    f
+    0
+    2
+}
+
+@setup tables
+test constraint-fails-in-the-body {
+    CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO item VALUES (1, 'again', 1); END $$;
+    SELECT f();
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "item_pkey"
+}
+
+@setup tables
+test write-fires-a-trigger {
+    CREATE FUNCTION upper_name() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := upper(NEW.name); RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON item FOR EACH ROW EXECUTE FUNCTION upper_name();
+    CREATE FUNCTION add_item(p_name text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        stored text;
+    BEGIN
+        INSERT INTO item VALUES (9, p_name, 0) RETURNING name INTO stored;
+        RETURN stored;
+    END $$;
+    SELECT add_item('mug');
+}
+expect {
+    MUG
+}
+
+@setup tables
+test write-in-a-trigger-function {
+    CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        n int;
+    BEGIN
+        INSERT INTO log (line) VALUES (TG_OP || ' ' || NEW.name) RETURNING id INTO n;
+        NEW.stock := n * 100;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON item FOR EACH ROW EXECUTE FUNCTION audit();
+    INSERT INTO item VALUES (3, 'hat', 0);
+    SELECT line, stock FROM log, item WHERE item.id = 3;
+}
+expect {
+    INSERT hat|100
+}
+
+# A function with SECURITY DEFINER writes a table that the role cannot write,
+# and one without it does not.
+@setup tables
+test definer-writes-a-table {
+    CREATE ROLE cw_app;
+    CREATE FUNCTION as_owner() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN UPDATE item SET stock = 77 WHERE id = 1; END $$;
+    CREATE FUNCTION as_caller() RETURNS void LANGUAGE plpgsql AS $$ BEGIN UPDATE item SET stock = 88 WHERE id = 1; END $$;
+    SET ROLE cw_app;
+    SELECT as_owner() IS NULL;
+    SELECT as_caller();
+}
+@sqlstate 42501
+expect error {
+    permission denied for table item
+}
+
+# The row-level security of the caller limits its own writes.
+@setup tables
+test row-level-security-of-a-write {
+    CREATE ROLE cw_rls;
+    ALTER TABLE item ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON item USING (id = 1) WITH CHECK (id = 1);
+    GRANT SELECT, UPDATE, INSERT ON item TO cw_rls;
+    CREATE FUNCTION set_all(n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN UPDATE item SET stock = n; END $$;
+    CREATE FUNCTION set_all_as_owner(n int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN UPDATE item SET stock = n; END $$;
+    SET ROLE cw_rls;
+    SELECT set_all(50) IS NULL;
+    RESET ROLE;
+    SELECT id, stock FROM item ORDER BY id;
+    SET ROLE cw_rls;
+    SELECT set_all_as_owner(60) IS NULL;
+    RESET ROLE;
+    SELECT id, stock FROM item ORDER BY id;
+}
+expect {
+    f
+    1|50
+    2|0
+    f
+    1|60
+    2|60
+}
+
+@setup tables
+test stable-function-cannot-write {
+    CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql STABLE AS $$ BEGIN DELETE FROM item; END $$;
+    SELECT f();
+}
+@sqlstate 0A000
+expect error {
+    DELETE is not allowed in a non-volatile function
+}
+
+# Calls that tursopg refuses
+
+@compat-gap "syntax:create-function"
+@setup tables
+test writes-the-table-that-the-query-reads {
+    CREATE FUNCTION f(p int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO item VALUES (p + 100, 'copy', 0); RETURN p; END $$;
+    SELECT f(id) FROM item ORDER BY id;
+    SELECT count(*) FROM item;
+}
+expect {
+    1
+    2
+    4
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+@setup tables
+test stable-function-reads-what-another-function-writes {
+    CREATE FUNCTION add_one() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (line) VALUES ('x'); RETURN 0; END $$;
+    CREATE FUNCTION lines() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT count(*) FROM log); END $$;
+    SELECT add_one(), lines();
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
