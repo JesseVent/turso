@@ -1,0 +1,239 @@
+# SECURITY DEFINER and SET search_path on functions in PL/pgSQL that a
+# statement calls.
+
+@database :memory:
+
+# A function without SECURITY DEFINER runs as the role that calls it.
+test invoker-cannot-read-the-table {
+    CREATE ROLE sd1_app;
+    CREATE TABLE secret (a int);
+    INSERT INTO secret VALUES (7);
+    CREATE FUNCTION peek() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT a FROM secret); END $$;
+    SET ROLE sd1_app;
+    SELECT peek();
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+test definer-reads-the-table-of-its-owner {
+    CREATE ROLE sd2_app;
+    CREATE TABLE secret (a int);
+    INSERT INTO secret VALUES (7);
+    CREATE FUNCTION peek() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT a FROM secret); END $$;
+    SET ROLE sd2_app;
+    SELECT peek();
+}
+expect {
+    7
+}
+
+# The rights of the owner end with the call.
+test definer-does-not-give-its-rights-to-the-statement {
+    CREATE ROLE sd3_app;
+    CREATE TABLE secret (a int);
+    INSERT INTO secret VALUES (7);
+    CREATE FUNCTION peek() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT a FROM secret); END $$;
+    SET ROLE sd3_app;
+    SELECT peek(), (SELECT count(*) FROM secret);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+# The arguments of a call are computed as the role that calls the function.
+test argument-is-computed-as-the-caller {
+    CREATE ROLE sd4_app;
+    CREATE TABLE secret (a int);
+    INSERT INTO secret VALUES (7);
+    CREATE FUNCTION same(n int) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN n; END $$;
+    SET ROLE sd4_app;
+    SELECT same((SELECT a FROM secret));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+# A superuser that calls the function of another role gets the rights of
+# that role, not its own.
+test definer-of-a-role-with-fewer-rights-than-the-caller {
+    CREATE ROLE sd5_low;
+    CREATE TABLE secret (a int);
+    INSERT INTO secret VALUES (7);
+    GRANT CREATE ON SCHEMA public TO sd5_low;
+    SET ROLE sd5_low;
+    CREATE FUNCTION peek() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT a FROM secret); END $$;
+    RESET ROLE;
+    SELECT peek();
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+
+# Row-level security of the caller limits a function without SECURITY
+# DEFINER, and not one with it.
+test row-level-security {
+    CREATE ROLE sd6_app;
+    CREATE TABLE note (id int, body text);
+    INSERT INTO note VALUES (1, 'open'), (2, 'hidden'), (3, 'hidden');
+    ALTER TABLE note ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON note USING (body = 'open');
+    GRANT SELECT ON note TO sd6_app;
+    CREATE FUNCTION seen() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM note); END $$;
+    CREATE FUNCTION all_of_them() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT count(*) FROM note); END $$;
+    SELECT seen(), all_of_them();
+    SET ROLE sd6_app;
+    SELECT seen(), all_of_them(), seen(), (SELECT count(*) FROM note);
+}
+expect {
+    3|3
+    1|3|1|1
+}
+
+# A function that a SECURITY DEFINER function calls runs as the owner, and a
+# SECURITY DEFINER function inside it as its own owner.
+test nested-calls {
+    CREATE ROLE sd7_app;
+    CREATE ROLE sd7_mid;
+    CREATE TABLE for_mid (a int);
+    CREATE TABLE for_super (a int);
+    INSERT INTO for_mid VALUES (1);
+    INSERT INTO for_super VALUES (2);
+    GRANT SELECT ON for_mid TO sd7_mid;
+    GRANT CREATE ON SCHEMA public TO sd7_mid;
+    CREATE FUNCTION as_super() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT a FROM for_super); END $$;
+    CREATE FUNCTION as_caller() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT a FROM for_mid); END $$;
+    SET ROLE sd7_mid;
+    CREATE FUNCTION as_mid() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN as_caller() * 10 + as_super(); END $$;
+    RESET ROLE;
+    SET ROLE sd7_app;
+    SELECT as_mid();
+    SELECT as_caller();
+}
+@sqlstate 42501
+expect error {
+    permission denied for table for_mid
+}
+
+# The common helper of a policy: a policy calls a SECURITY DEFINER function
+# that reads a table that the role cannot read.
+test in-a-policy {
+    CREATE ROLE sd8_app;
+    CREATE TABLE member (team int, name text);
+    CREATE TABLE doc (team int, title text);
+    INSERT INTO member VALUES (1, 'sd8_app');
+    INSERT INTO doc VALUES (1, 'ours'), (2, 'theirs');
+    CREATE FUNCTION teams_of(role text, wanted int) RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+    BEGIN
+        RETURN (SELECT count(*) FROM member) = 1 AND wanted = 1 AND role = 'sd8_app';
+    END $$;
+    ALTER TABLE doc ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON doc USING (teams_of('sd8_app', team));
+    GRANT SELECT ON doc TO sd8_app;
+    SET ROLE sd8_app;
+    SELECT title FROM doc;
+}
+expect {
+    ours
+}
+
+test in-the-catalog {
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$ BEGIN RETURN 1; END $$;
+    CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql SET search_path = '' AS $$ BEGIN RETURN 1; END $$;
+    SELECT proname, prosecdef, proconfig FROM pg_proc WHERE proname IN ('f', 'g') ORDER BY 1;
+}
+expect {
+    f|t|{"search_path=public, pg_temp"}
+    g|f|{"search_path=\"\""}
+}
+
+# The body finds a table without a schema on the search path of SET, whatever
+# the search path of the session is.
+test search-path-of-the-function {
+    CREATE SCHEMA app;
+    CREATE TABLE t (a int);
+    CREATE TABLE app.t (a int);
+    INSERT INTO t VALUES (1);
+    INSERT INTO app.t VALUES (2);
+    CREATE FUNCTION in_app() RETURNS int LANGUAGE plpgsql SET search_path = app AS $$ BEGIN RETURN (SELECT a FROM t); END $$;
+    CREATE FUNCTION in_session() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT a FROM t); END $$;
+    SELECT in_app(), in_session(), (SELECT a FROM t);
+    SET search_path = app, public;
+    SELECT in_app(), in_session(), (SELECT a FROM t);
+}
+expect {
+    2|1|1
+    2|2|2
+}
+
+test empty-search-path {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION with_schema() RETURNS int LANGUAGE plpgsql SET search_path = '' AS $$ BEGIN RETURN (SELECT a FROM public.t); END $$;
+    CREATE FUNCTION without_schema() RETURNS int LANGUAGE plpgsql SET search_path TO '' AS $$ BEGIN RETURN (SELECT a FROM t); END $$;
+    SELECT with_schema();
+    SELECT without_schema();
+}
+@sqlstate 42P01
+expect error {
+    relation "t" does not exist
+}
+
+# The search path holds for the functions that the body calls.
+test search-path-reaches-nested-calls {
+    CREATE SCHEMA app;
+    CREATE TABLE t (a int);
+    CREATE TABLE app.t (a int);
+    INSERT INTO t VALUES (1);
+    INSERT INTO app.t VALUES (2);
+    CREATE FUNCTION read_t() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT a FROM t); END $$;
+    CREATE FUNCTION outer_f() RETURNS int LANGUAGE plpgsql SET search_path = app, public AS $$ BEGIN RETURN read_t(); END $$;
+    SELECT outer_f(), read_t();
+}
+expect {
+    2|1
+}
+
+# Other parameters, and reads of what the call changed
+
+@compat-gap "syntax:create-function"
+test another-parameter {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql SET timezone = 'UTC' AS $$ BEGIN RETURN current_setting('timezone'); END $$;
+    SELECT f();
+}
+expect {
+    UTC
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test current-user-in-a-definer-function {
+    CREATE ROLE sd9_app;
+    CREATE FUNCTION who() RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN current_user = 'sd9_app'; END $$;
+    SET ROLE sd9_app;
+    SELECT who();
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test search-path-setting-in-the-body {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN RETURN current_setting('search_path'); END $$;
+    SELECT f();
+}
+expect {
+    pg_catalog
+}
+@sqlstate 0A000
+expect @tursopg error {
+}

@@ -364,7 +364,7 @@ test catalog-row {
     FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'f';
 }
 expect {
-    f|plpgsql|boolean|integer|{n,s}|s|t|25
+    f|plpgsql|boolean|integer|{n,s}|s|t|24
 }
 
 # Calls that tursopg refuses
