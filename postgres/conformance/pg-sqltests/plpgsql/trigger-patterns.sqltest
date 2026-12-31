@@ -16,7 +16,6 @@
 
 # Keep the locked rows. The BEFORE DELETE trigger returns NULL for a locked
 # row, so the DELETE skips it, and it returns OLD for the other rows.
-@compat-gap "syntax:plpgsql-return"
 test ignore-deletes {
     CREATE TABLE settings (name text PRIMARY KEY, value text, locked boolean);
     INSERT INTO settings VALUES ('theme', 'dark', true), ('lang', 'en', false), ('tz', 'UTC', true);
@@ -34,9 +33,6 @@ test ignore-deletes {
 expect {
     theme
     tz
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # Keep the time of the last change of each row.
