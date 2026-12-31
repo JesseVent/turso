@@ -36,18 +36,19 @@ use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{emit_output_text, BindScope};
-use crate::translate::plan::{ColumnMask, Plan, QueryDestination};
+use crate::translate::plan::{result_value_types, ColumnMask, Plan, QueryDestination};
 use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{to_u32, DialectHalt, HaltAction, HaltRegisters, Insn};
-use crate::vdbe::CursorID;
+use crate::vdbe::{BranchOffset, CursorID};
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
 use super::{
-    assigned_column, resolve_row_reference, BodyKey, BodySettings, FunctionCall, TriggerRow,
+    assigned_column, check_function_calls, resolve_row_reference, BodyKey, BodySettings, CodeStart,
+    FunctionCall, TriggerRow,
 };
 
 /// Writes the body of one trigger into a subprogram. The dialect of the
@@ -210,9 +211,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         )?;
         program.prologue();
         let body_resolver = resolver.fork_for_function(&function_settings, &settings.connection);
-        if function_settings != FunctionSettings::default() {
-            program.function_settings = Some(Box::new(function_settings));
-        }
+        program.function_settings = Some(Box::new(function_settings));
         let parameter =
             |position: usize| NonZero::new(position + 1).expect("a parameter number starts at 1");
         let mut builder = Box::new(Self {
@@ -329,6 +328,184 @@ impl<'a> TriggerBodyBuilder<'a> {
         if changes_rows {
             self.program.emit_insn(Insn::ResetCount);
         }
+        Ok(())
+    }
+
+    /// Makes the statements and the expressions that come next read the
+    /// variables in `names`: each has the parts of a name, such as `x` or
+    /// `b.x`, and the expression that reads the variable. A later variable
+    /// hides an earlier one with the same name. A name that is also a column
+    /// of the statement is an error.
+    pub fn set_names(&mut self, names: &[(Vec<String>, ast::Expr)]) {
+        self.resolver.body_names = std::cell::RefCell::new(Some(names.into()));
+    }
+
+    /// Appends `statement` as [Self::append_statement] does, and keeps its
+    /// first row. The statement stops after the number of rows of `stop`, if
+    /// any. Only a SELECT can stop, because an INSERT, UPDATE or DELETE must
+    /// change each row.
+    ///
+    /// The code after this one can read the row. See [QueryRow].
+    pub fn append_query(
+        &mut self,
+        mut statement: Box<ast::Stmt>,
+        stop: Option<StopAfter>,
+    ) -> Result<QueryRow> {
+        self.assert_reachable();
+        let changes_rows = self.prepare_statement(&mut statement)?;
+        assert!(
+            stop.is_none() || !changes_rows,
+            "a statement that changes rows runs to its end"
+        );
+        self.close_cursors();
+        let first = self.program.alloc_registers(2);
+        let second = first + 1;
+        self.program.emit_null(first, Some(second));
+        // The number of the columns is known after the translation, so the code
+        // that sets them to NULL comes before the statement by a jump.
+        let clear = self.program.allocate_label();
+        let run = self.program.allocate_label();
+        self.program.emit_insn(Insn::Goto { target_pc: clear });
+        self.program.preassign_label_to_next_insn(run);
+        self.program.set_may_abort(changes_rows);
+        self.program.result_columns.clear();
+        let start = self.program.insns.len();
+        translate_inner(
+            statement,
+            &mut self.resolver,
+            &mut self.program,
+            self.connection,
+            "trigger subprogram",
+            &BindScope::default(),
+        )?;
+        self.may_abort |= self.program.may_abort();
+        let types = result_value_types(&self.program.result_columns);
+        let count = self.program.result_columns.len();
+        self.program.result_columns.clear();
+        self.program.result_column_types = None;
+        let end = self.program.allocate_label();
+        if changes_rows {
+            // A statement without RETURNING gives no row, but it can change some.
+            let changed = self.program.alloc_register();
+            self.program.emit_insn(Insn::ChangeCount { dest: changed });
+            self.program.emit_insn(Insn::ResetCount);
+            self.program.emit_insn(Insn::IfNot {
+                reg: changed,
+                target_pc: end,
+                jump_if_null: true,
+            });
+            self.program.emit_int(1, first);
+        }
+        self.program.emit_insn(Insn::Goto { target_pc: end });
+
+        // Each row that the statement gives runs the code that keeps it, in
+        // place of the instruction that sends the row to a client.
+        let row = self.program.alloc_registers(count.max(1));
+        let mut handlers: Vec<(usize, BranchOffset)> = Vec::new();
+        let return_reg = self.program.alloc_register();
+        for index in start..self.program.insns.len() {
+            let Insn::ResultRow { start_reg, .. } = self.program.insns[index] else {
+                continue;
+            };
+            let known = handlers.iter().find(|(from, _)| *from == start_reg);
+            let target_pc = match known {
+                Some((_, handler)) => *handler,
+                None => {
+                    let handler = self.program.allocate_label();
+                    handlers.push((start_reg, handler));
+                    handler
+                }
+            };
+            self.program.insns[index] = Insn::Gosub {
+                target_pc,
+                return_reg,
+            };
+        }
+        for (from, handler) in handlers {
+            self.program.preassign_label_to_next_insn(handler);
+            let is_second = self.program.allocate_label();
+            self.program.emit_insn(Insn::NotNull {
+                reg: first,
+                target_pc: is_second,
+            });
+            self.program.emit_insn(Insn::Copy {
+                src_reg: from,
+                dst_reg: row,
+                extra_amount: count - 1,
+            });
+            self.program.emit_int(1, first);
+            self.emit_end_of_row(stop == Some(StopAfter::OneRow), return_reg, end);
+            self.program.preassign_label_to_next_insn(is_second);
+            self.program.emit_int(1, second);
+            self.emit_end_of_row(stop == Some(StopAfter::TwoRows), return_reg, end);
+        }
+        self.program.preassign_label_to_next_insn(clear);
+        self.program.emit_null(row, Some(row + count.max(1) - 1));
+        self.program.emit_insn(Insn::Goto { target_pc: run });
+        self.program.preassign_label_to_next_insn(end);
+        let read = |register: usize, ty: ast::ValueType| {
+            ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
+                register,
+                ty: ty.ty,
+                collation: ty.collation,
+            }))
+        };
+        Ok(QueryRow {
+            values: types
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(position, ty)| read(row + position, ty))
+                .collect(),
+            first,
+            second,
+        })
+    }
+
+    /// Emits the end of the code that keeps a row: the statement goes on with
+    /// its next row, or stops if `stops`.
+    fn emit_end_of_row(&mut self, stops: bool, return_reg: usize, end: BranchOffset) {
+        self.program.emit_insn(if stops {
+            Insn::Goto { target_pc: end }
+        } else {
+            Insn::Return {
+                return_reg,
+                can_fallthrough: false,
+            }
+        });
+    }
+
+    /// Appends code that runs `then` when `row` has the rows that `test`
+    /// says, and else `otherwise`.
+    pub fn append_if_rows<T, O>(
+        &mut self,
+        row: &QueryRow,
+        test: RowTest,
+        then: T,
+        otherwise: O,
+    ) -> Result<()>
+    where
+        T: FnOnce(&mut Self) -> Result<()>,
+        O: FnOnce(&mut Self) -> Result<()>,
+    {
+        self.assert_reachable();
+        let (other, end) = (self.program.allocate_label(), self.program.allocate_label());
+        let reg = match test {
+            RowTest::HasRow => row.first,
+            RowTest::HasSecondRow => row.second,
+        };
+        self.program.emit_insn(Insn::IsNull {
+            reg,
+            target_pc: other,
+        });
+        let then_ends = self.append_branch(then)?;
+        if !then_ends {
+            self.program.emit_insn(Insn::Goto { target_pc: end });
+        }
+        self.program.preassign_label_to_next_insn(other);
+        let otherwise_ends = self.append_branch(otherwise)?;
+        self.program.preassign_label_to_next_insn(end);
+        self.ended = then_ends && otherwise_ends;
         Ok(())
     }
 
@@ -869,6 +1046,11 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.database.as_ref()
     }
 
+    /// Records the volatility of the function of the body in its program.
+    pub(super) fn set_volatility(&mut self, volatility: crate::dialect::FunctionVolatility) {
+        self.program.function_volatility = Some(volatility);
+    }
+
     /// The privileges that the statements of the body recorded in a list of
     /// their own. The body of a function has one when it runs as a role that
     /// needs privileges, and the statement that calls it needs none.
@@ -967,6 +1149,33 @@ pub enum IfNull {
     },
 }
 
+/// When a query of a body stops (see [TriggerBodyBuilder::append_query]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAfter {
+    OneRow,
+    /// The query runs until it is known that it has more than one row.
+    TwoRows,
+}
+
+/// What [TriggerBodyBuilder::append_if_rows] tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTest {
+    /// The query gave a row, or the statement changed one.
+    HasRow,
+    /// The query gave a second row.
+    HasSecondRow,
+}
+
+/// The first row of a query of a body (see [TriggerBodyBuilder::append_query]).
+pub struct QueryRow {
+    /// An expression that reads each column of the row, with the type of the
+    /// column. Each is NULL when the query gave no row.
+    pub values: Vec<ast::Expr>,
+    /// The registers that are NULL until the first and the second row.
+    first: usize,
+    second: usize,
+}
+
 /// A variable of a trigger body (see [TriggerBodyBuilder::declare_variable]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyVariable(usize);
@@ -993,6 +1202,7 @@ fn emit_typed_value(
     what: &str,
     convert: impl FnOnce(&mut Plan) -> Result<()>,
 ) -> Result<usize> {
+    let start = CodeStart::of(program);
     let reg = program.alloc_register();
     // The typer converts the value, so the binding keeps an untyped literal,
     // as for the source of an INSERT.
@@ -1008,6 +1218,7 @@ fn emit_typed_value(
     refuse_set_returning_call(&query.plan, what)?;
     convert(&mut query.plan)?;
     compile_query(query, resolver, program, connection)?;
+    check_function_calls(program, start)?;
     Ok(reg)
 }
 

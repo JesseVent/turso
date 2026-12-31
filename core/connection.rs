@@ -627,6 +627,14 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// A function whose body runs (see [Connection::running_function]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunningFunction {
+    /// The body runs with the role of a function, and not with the role of the
+    /// session.
+    pub has_own_role: bool,
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -702,6 +710,8 @@ pub struct Connection {
     /// The search path of the function whose body runs, as the dialect shows
     /// it, when the function has its own (see [Connection::in_function]).
     function_search_path: RwLock<Option<String>>,
+    /// The function whose body runs (see [Connection::in_function]).
+    running_function: RwLock<Option<RunningFunction>>,
     /// Set before the first temp or attached database is installed and
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
@@ -1016,6 +1026,7 @@ impl Connection {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             function_search_path: RwLock::new(None),
+            running_function: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
             query_only: CompiledFlag::new(false),
             tx_read_only: CompiledFlag::new(false),
@@ -3898,6 +3909,17 @@ impl Connection {
         self.function_search_path.read().clone()
     }
 
+    /// The function whose body runs now, or the one that calls it when that
+    /// one has its own role. None outside a function.
+    pub fn running_function(&self) -> Option<RunningFunction> {
+        *self.running_function.read()
+    }
+
+    /// Whether the body of a trigger runs now.
+    pub fn runs_trigger(&self) -> bool {
+        !self.executing_triggers.is_empty()
+    }
+
     /// Runs `f`, one step of the body of a function, with the role and the
     /// search path of `settings`, and then restores those of the session. A
     /// body can stop between two steps, for example to wait for IO, and its
@@ -3914,6 +3936,7 @@ impl Connection {
         struct Restore<'a> {
             connection: &'a Connection,
             role: RoleId,
+            caller: Option<RunningFunction>,
             /// The search path of the session, and the one of the function
             /// that calls this function.
             search_path: Option<(Option<Vec<String>>, Option<String>)>,
@@ -3921,6 +3944,7 @@ impl Connection {
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 *self.connection.current_role.write() = self.role;
+                *self.connection.running_function.write() = self.caller;
                 if let Some((search_path, text)) = self.search_path.take() {
                     *self.connection.search_path.write() = search_path;
                     *self.connection.function_search_path.write() = text;
@@ -3928,9 +3952,11 @@ impl Connection {
             }
         }
         let role = self.current_role();
+        let caller = self.running_function();
         let _restore = Restore {
             connection: self,
             role,
+            caller,
             search_path: settings.search_path.as_ref().map(|path| {
                 (
                     self.search_path.write().replace(path.namespaces.clone()),
@@ -3939,6 +3965,10 @@ impl Connection {
             }),
         };
         *self.current_role.write() = settings.run_as.unwrap_or(role);
+        *self.running_function.write() = Some(RunningFunction {
+            has_own_role: settings.run_as.is_some()
+                || caller.is_some_and(|caller| caller.has_own_role),
+        });
         f()
     }
 

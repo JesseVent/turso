@@ -3,6 +3,8 @@
 //! Each call runs the body as a subprogram, as a trigger that fires runs its
 //! body. A statement compiles the body of a function one time for its calls.
 
+use std::collections::BTreeSet;
+
 use crate::ast;
 use crate::namespace::NamespaceRef;
 use crate::security::permission::RelationPermissions;
@@ -10,7 +12,9 @@ use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::subprogram::{emit_subprogram_call, BuiltSubprogram};
 use crate::translate::ProgramBuilder;
-use crate::vdbe::insn::Insn;
+use crate::vdbe::builder::CursorType;
+use crate::vdbe::insn::{Insn, Subprogram};
+use crate::vdbe::PreparedProgram;
 use crate::{LimboError, Result, MAIN_DB_ID};
 
 use super::{RoleId, TriggerBodies, TriggerBodyBuilder};
@@ -167,6 +171,7 @@ fn compile_body(resolver: &Resolver, call: &FunctionCall) -> Result<BuiltSubprog
             })
         })
     })?;
+    builder.set_volatility(info.volatility);
     let permissions = builder.take_own_permissions(resolver);
     bodies
         .0
@@ -175,6 +180,113 @@ fn compile_body(resolver: &Resolver, call: &FunctionCall) -> Result<BuiltSubprog
         .permissions
         .extend(permissions);
     builder.build().map(|body| body.into_subprogram())
+}
+
+/// The place in a program where the code of a statement starts.
+#[derive(Clone, Copy)]
+pub(in crate::translate) struct CodeStart {
+    insns: usize,
+    cursors: usize,
+}
+
+impl CodeStart {
+    pub(in crate::translate) fn of(program: &ProgramBuilder) -> Self {
+        Self {
+            insns: program.insns.len(),
+            cursors: program.cursor_ref.len(),
+        }
+    }
+}
+
+/// Fails when the statement whose code is the code of `program` from `start`
+/// on calls a function that writes a table that the statement also uses,
+/// itself or through a function that is not VOLATILE.
+// FIXME(pg-snapshot): in PostgreSQL, the statement does not see the rows that
+// the function writes, and each cursor keeps its place. Cursors that read the
+// snapshot of the statement replace this refusal.
+pub(in crate::translate) fn check_function_calls(
+    program: &ProgramBuilder,
+    start: CodeStart,
+) -> Result<()> {
+    let mut written = BTreeSet::new();
+    let mut used = BTreeSet::new();
+    for insn in &program.insns[start.insns..] {
+        let Insn::Program {
+            program: Subprogram::PreparedProgram(callee),
+            ..
+        } = insn
+        else {
+            continue;
+        };
+        let Some(volatility) = callee.function_volatility else {
+            continue;
+        };
+        add_written_tables(callee, &mut written);
+        if volatility != crate::dialect::FunctionVolatility::Volatile {
+            add_used_tables(callee, &mut used);
+        }
+    }
+    if written.is_empty() {
+        return Ok(());
+    }
+    used.extend(
+        program.cursor_ref[start.cursors..]
+            .iter()
+            .filter_map(|(_, cursor)| table_of(cursor)),
+    );
+    match written.intersection(&used).next() {
+        Some(table) => Err(LimboError::NotSupported(format!(
+            "a call of a function that writes the table {table}, in a statement that uses the \
+             table, is not supported"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Adds to `tables` the tables that `program` writes, also in the programs
+/// that it runs.
+fn add_written_tables(program: &PreparedProgram, tables: &mut BTreeSet<String>) {
+    for insn in &program.insns {
+        match insn {
+            Insn::OpenWrite { cursor_id, .. } => {
+                tables.extend(table_of(&program.cursor_ref[*cursor_id].1));
+            }
+            Insn::Program {
+                program: Subprogram::PreparedProgram(callee),
+                ..
+            } => add_written_tables(callee, tables),
+            _ => {}
+        }
+    }
+}
+
+/// Adds to `tables` the tables that `program` opens, also in the programs
+/// that it runs.
+fn add_used_tables(program: &PreparedProgram, tables: &mut BTreeSet<String>) {
+    tables.extend(
+        program
+            .cursor_ref
+            .iter()
+            .filter_map(|(_, cursor)| table_of(cursor)),
+    );
+    for insn in &program.insns {
+        if let Insn::Program {
+            program: Subprogram::PreparedProgram(callee),
+            ..
+        } = insn
+        {
+            add_used_tables(callee, tables);
+        }
+    }
+}
+
+/// The name of the table of the main database that `cursor` reads or writes.
+fn table_of(cursor: &CursorType) -> Option<String> {
+    match cursor {
+        CursorType::BTreeTable(table) => Some(table.name.as_str().to_string()),
+        CursorType::BTreeIndex(index) => Some(index.table_name.to_string()),
+        _ => None,
+    }
 }
 
 impl TriggerBodies {

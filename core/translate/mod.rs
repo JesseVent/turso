@@ -698,6 +698,7 @@ fn translate_statement(
         None
     };
     let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    let start = trigger_exec::CodeStart::of(program);
     shared
         .trigger_bodies
         .with_statement_writes(is_write, || match stmt {
@@ -708,6 +709,7 @@ fn translate_statement(
                 translate_other_statement(stmt, resolver, program, connection, input, stored_names)
             }
         })?;
+    trigger_exec::check_function_calls(program, start)?;
 
     if is_write {
         if registers_its_writes {

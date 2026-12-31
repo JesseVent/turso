@@ -158,6 +158,8 @@ pub const ERRCODE_CONFIG_FILE_ERROR: &str = "F0000";
 
 // Class P0 - PL/pgSQL Error
 pub const ERRCODE_RAISE_EXCEPTION: &str = "P0001";
+pub const ERRCODE_NO_DATA_FOUND: &str = "P0002";
+pub const ERRCODE_TOO_MANY_ROWS: &str = "P0003";
 pub const ERRCODE_ASSERT_FAILURE: &str = "P0004";
 
 // Class XX - Internal Error

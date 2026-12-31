@@ -3,5 +3,6 @@
 //! with it (see [crate::Dialect::compile_trigger_body]).
 
 pub use crate::translate::trigger_exec::{
-    BodyError, BodyVariable, ErrorField, IfNull, TextPart, TriggerBodyBuilder,
+    BodyError, BodyVariable, ErrorField, IfNull, QueryRow, RowTest, StopAfter, TextPart,
+    TriggerBodyBuilder,
 };

@@ -195,6 +195,9 @@ pub struct Resolver<'a> {
     /// The search path of the function whose body the resolver compiles, or
     /// of the function that calls it. None for the search path of the session.
     pub(super) function_search_path: Option<Rc<[String]>>,
+    /// The names that the statements of a body can read besides the columns of
+    /// their tables: the variables of the body (see [BodyNames]).
+    pub(super) body_names: RefCell<BodyNames>,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     origin: StatementOrigin,
@@ -392,6 +395,11 @@ impl Resolver<'static> {
     }
 }
 
+/// The variables of a body that its statements can read, each with the parts
+/// of a name that reads it, such as `x` or `b.x`, and with the expression that
+/// reads it. None outside a body with variables.
+pub(super) type BodyNames = Option<Rc<[(Vec<String>, ast::Expr)]>>;
+
 impl<'a> Resolver<'a> {
     /// Compiles `f` as for the superuser, so neither privileges nor
     /// row-level security limit anything, and then restores the role.
@@ -452,6 +460,7 @@ impl<'a> Resolver<'a> {
             row_security_role,
             run_as: None,
             function_search_path: None,
+            body_names: RefCell::default(),
             origin,
             typing,
         }
@@ -546,6 +555,7 @@ impl<'a> Resolver<'a> {
             row_security_role: self.row_security_role,
             run_as: self.run_as,
             function_search_path: self.function_search_path.clone(),
+            body_names: self.body_names.clone(),
             origin: self.origin,
             typing: self.typing.clone(),
         }
@@ -571,6 +581,7 @@ impl<'a> Resolver<'a> {
             row_security_role: self.row_security_role,
             run_as: self.run_as,
             function_search_path: self.function_search_path.clone(),
+            body_names: self.body_names.clone(),
             origin: self.origin,
             typing: self.typing.clone(),
         }
@@ -690,6 +701,7 @@ impl<'a> Resolver<'a> {
         trigger_name: String,
     ) -> Resolver<'a> {
         let fork = self.fork();
+        fork.body_names.take();
         *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
             namespace,
             kind: "trigger",
@@ -706,6 +718,8 @@ impl<'a> Resolver<'a> {
         connection: &crate::Connection,
     ) -> Resolver<'a> {
         let mut fork = self.fork();
+        // The body does not read the variables of the body that calls it.
+        fork.body_names.take();
         if *settings == crate::dialect::FunctionSettings::default() {
             return fork;
         }
@@ -752,8 +766,35 @@ impl<'a> Resolver<'a> {
     /// Runs `f`, which compiles a stored expression inside a statement that uses it. Example: a
     /// policy of a table that a SELECT reads. The lookups need no USAGE and the typer has no clock.
     pub(super) fn in_stored_expression<T>(&self, f: impl FnOnce() -> T) -> T {
-        self.typing
-            .with_clock(None, || self.catalog.without_usage_checks(f))
+        // A stored expression was written outside the body that uses it.
+        let names = self.body_names.take();
+        let result = self
+            .typing
+            .with_clock(None, || self.catalog.without_usage_checks(f));
+        self.body_names.replace(names);
+        result
+    }
+
+    /// The variable of a body that `names`, the parts of a name, read. The
+    /// text of a view does not read the variables of the body that reads the
+    /// view.
+    pub(super) fn body_variable(&self, names: &[&str]) -> Option<ast::Expr> {
+        let variables = self.body_names.borrow();
+        let variables = variables.as_ref()?;
+        if self.catalog.enclosing_view().is_some() {
+            return None;
+        }
+        // A later variable hides an earlier one with the same name.
+        variables
+            .iter()
+            .rev()
+            .find(|(variable, _)| {
+                variable
+                    .iter()
+                    .map(String::as_str)
+                    .eq(names.iter().copied())
+            })
+            .map(|(_, read)| read.clone())
     }
 
     pub(super) fn resolve_function(

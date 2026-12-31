@@ -40,8 +40,11 @@ use std::collections::BTreeSet;
 mod builder;
 mod function_call;
 use builder::CompiledTriggerBody;
-pub use builder::{BodyError, BodyVariable, ErrorField, IfNull, TextPart, TriggerBodyBuilder};
-pub(super) use function_call::{emit_function_call, FunctionCall};
+pub use builder::{
+    BodyError, BodyVariable, ErrorField, IfNull, QueryRow, RowTest, StopAfter, TextPart,
+    TriggerBodyBuilder,
+};
+pub(super) use function_call::{check_function_calls, emit_function_call, CodeStart, FunctionCall};
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {

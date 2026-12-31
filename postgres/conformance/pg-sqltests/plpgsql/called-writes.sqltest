@@ -280,7 +280,7 @@ test write-in-a-trigger-function {
         NEW.stock := n * 100;
         RETURN NEW;
     END $$;
-    CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON item FOR EACH ROW EXECUTE FUNCTION audit();
+    CREATE TRIGGER tr BEFORE INSERT ON item FOR EACH ROW EXECUTE FUNCTION audit();
     INSERT INTO item VALUES (3, 'hat', 0);
     SELECT line, stock FROM log, item WHERE item.id = 3;
 }

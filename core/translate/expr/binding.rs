@@ -2870,18 +2870,45 @@ fn bind_node(
                 connection,
             )?;
         }
-        Expr::Id(_) => {
-            return bind_id(
+        Expr::Id(id) => {
+            // An output name comes before a variable, as in ORDER BY.
+            let names_alias = find_result_column_by_alias(
+                resolver.schema().ident_rules(),
+                scope.aliases,
+                &resolver.schema().ident_rules().key(id.as_str()),
+            )
+            .is_some();
+            let mut variable = (!names_alias)
+                .then(|| body_variable(&[id.as_str()], scope, resolver))
+                .flatten();
+            let name = variable.is_some().then(|| id.as_str().to_string());
+            let walk = bind_id(
                 expr,
                 referenced_tables,
                 subquery_context,
                 excluded,
                 scope,
                 resolver,
-            );
+                &mut variable,
+            )?;
+            refuse_column_and_variable(None, name, variable, resolver)?;
+            return Ok(walk);
         }
-        Expr::Qualified(..) => {
-            return bind_qualified(expr, referenced_tables, scope, resolver);
+        Expr::Qualified(tbl, id) => {
+            let mut variable = body_variable(&[tbl.as_str(), id.as_str()], scope, resolver);
+            let name = variable.is_some().then(|| id.as_str().to_string());
+            let table = variable.is_some().then(|| tbl.as_str().to_string());
+            let walk = bind_qualified(expr, referenced_tables, scope, resolver, &mut variable)?;
+            refuse_column_and_variable(table, name, variable, resolver)?;
+            return Ok(walk);
+        }
+        // `$n` reads the parameter n of the function whose body has the statement.
+        Expr::Parameter(parameter) if matches!(parameter.kind, ast::ParameterKind::Numbered) => {
+            let name = format!("${}", parameter.index);
+            if let Some(variable) = body_variable(&[&name], scope, resolver) {
+                *expr = variable;
+                return Ok(WalkControl::SkipChildren);
+            }
         }
         Expr::DoublyQualified(..) => {
             return bind_doubly_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -2896,7 +2923,38 @@ fn bind_node(
     Ok(WalkControl::Continue)
 }
 
-/// Binds an unqualified name for [bind_node].
+/// The variable of a body that `names`, the parts of a name in the clause of `scope`, read. The
+/// expressions of the schema and the bodies of SQL functions were written outside the body.
+fn body_variable(names: &[&str], scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Option<Expr> {
+    let is_of_body = scope.inlined_functions.is_empty()
+        && scope.self_reference.is_none()
+        && !scope.stored_schema
+        && !scope.column_default;
+    is_of_body.then(|| resolver.body_variable(names)).flatten()
+}
+
+/// Fails when `name` is the name of a column and of a variable of the body. The bind of the name
+/// takes `variable` when no column has the name.
+fn refuse_column_and_variable(
+    table: Option<String>,
+    name: Option<String>,
+    variable: Option<Expr>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let (Some(column), Some(_)) = (name, variable) else {
+        return Ok(());
+    };
+    Err(resolver
+        .catalog
+        .dialect
+        .refusal_error(crate::dialect::Refusal::AmbiguousColumn {
+            table: table.as_deref(),
+            column: &column,
+        }))
+}
+
+/// Binds an unqualified name for [bind_node]. `variable` is the variable of the body with this
+/// name, which the bind takes when no column has the name.
 #[inline(never)]
 fn bind_id(
     expr: &mut Expr,
@@ -2905,12 +2963,17 @@ fn bind_id(
     excluded: &[TableInternalId],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
+    variable: &mut Option<Expr>,
 ) -> Result<WalkControl> {
     let Expr::Id(id) = expr else {
         unreachable!("bind_node calls bind_id for this kind of expression");
     };
     crate::stack::trace_stack!("bind_id");
     let Some(referenced_tables) = referenced_tables else {
+        if let Some(variable) = variable.take() {
+            *expr = variable;
+            return Ok(WalkControl::SkipChildren);
+        }
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::MissingColumn {
                 table: None,
@@ -3083,6 +3146,10 @@ fn bind_id(
                 return Ok(WalkControl::SkipChildren);
             }
         }
+        if let Some(variable) = variable.take() {
+            *expr = variable;
+            return Ok(WalkControl::SkipChildren);
+        }
         Err(dialect.refusal_error(missing_column))
     }
 }
@@ -3093,13 +3160,14 @@ fn names_a_table(tables: &TableReferences, name: &str, excluded: &[TableInternal
         || outer_tables_named(tables, name).next().is_some()
 }
 
-/// Binds a name qualified by a table for [bind_node].
+/// Binds a name qualified by a table for [bind_node]. `variable` is as for [bind_id].
 #[inline(never)]
 fn bind_qualified(
     expr: &mut Expr,
     referenced_tables: &mut Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
+    variable: &mut Option<Expr>,
 ) -> Result<WalkControl> {
     let Expr::Qualified(tbl, id) = expr else {
         unreachable!("bind_node calls bind_qualified for this kind of expression");
@@ -3109,6 +3177,10 @@ fn bind_qualified(
     // not hide a matching column in an outer scope.
     tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
     let Some(referenced_tables) = referenced_tables else {
+        if let Some(variable) = variable.take() {
+            *expr = variable;
+            return Ok(WalkControl::SkipChildren);
+        }
         return Err(resolver.catalog.dialect.refusal_error(
             crate::dialect::Refusal::MissingColumn {
                 table: Some(tbl.as_str()),
@@ -3129,6 +3201,16 @@ fn bind_qualified(
         &normalized_id,
         scope,
     )?;
+
+    if matches!(
+        qualified_match,
+        QualifiedNameMatch::NoTable | QualifiedNameMatch::NoColumn
+    ) {
+        if let Some(variable) = variable.take() {
+            *expr = variable;
+            return Ok(WalkControl::SkipChildren);
+        }
+    }
 
     // --- Error reporting. ---
     if matches!(qualified_match, QualifiedNameMatch::NoTable) {

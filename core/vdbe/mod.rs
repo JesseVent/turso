@@ -2698,6 +2698,8 @@ pub struct PreparedProgram {
     /// What the program changes in the session while it runs, for the body of a
     /// function that changes something.
     pub(crate) function_settings: Option<Box<crate::dialect::FunctionSettings>>,
+    /// The volatility of the function whose body the program is.
+    pub(crate) function_volatility: Option<crate::dialect::FunctionVolatility>,
     /// Whether this program is a subprogram (trigger or FK action) that runs within a parent statement.
     is_subprogram: bool,
     /// Whether the schema this program was translated against has any

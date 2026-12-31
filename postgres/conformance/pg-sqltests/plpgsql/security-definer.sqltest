@@ -230,3 +230,81 @@ test search-path-setting-in-the-body {
 expect {
     pg_catalog
 }
+
+# A body cannot leave the role or the search path that core compiled it for.
+test definer-cannot-change-the-role {
+    CREATE ROLE sdx_app;
+    CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM set_config('role', 'sdx_app', false); END $$;
+    SELECT f();
+}
+@sqlstate 42501
+expect error {
+    cannot set parameter "role" within security-definer function
+}
+
+test function-in-a-definer-function-cannot-change-the-role {
+    CREATE ROLE sdy_app;
+    CREATE FUNCTION change() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN set_config('role', 'sdy_app', false); END $$;
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN change(); END $$;
+    SELECT f();
+}
+@sqlstate 42501
+expect error {
+    cannot set parameter "role" within security-definer function
+}
+
+@compat-gap "syntax:create-function"
+test change-of-the-role-in-a-body {
+    CREATE ROLE sdz_app;
+    CREATE TABLE secret (a int);
+    CREATE FUNCTION f() RETURNS bigint LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM set_config('role', 'sdz_app', true);
+        RETURN (SELECT count(*) FROM secret);
+    END $$;
+    SELECT f();
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test change-of-the-search-path-in-a-body {
+    CREATE SCHEMA app;
+    CREATE TABLE t (a int);
+    CREATE TABLE app.t (a int);
+    INSERT INTO app.t VALUES (2);
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM set_config('search_path', 'app', true);
+        RETURN (SELECT a FROM t);
+    END $$;
+    SELECT f();
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# The role of the session is the same after a call, also after a call that
+# fails.
+test role-after-a-call-that-fails {
+    CREATE ROLE sdw_app;
+    CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN 1 / n; END $$;
+    CREATE TABLE secret (a int);
+    SET ROLE sdw_app;
+    SELECT f(1), current_user;
+    BEGIN;
+    SAVEPOINT s;
+    SELECT count(*) FROM secret;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table secret
+}

@@ -3286,13 +3286,7 @@ pub(crate) fn set_search_path(
     value: Option<&str>,
     scope: SettingScope,
 ) -> Result<String> {
-    // FIXME(pg-guc-nesting): PostgreSQL gives the parameter its old value when a function with
-    // SET search_path ends. A stack of the values of each parameter replaces this refusal.
-    if conn.function_search_path().is_some() {
-        return Err(not_supported(
-            "a change of search_path in a function with SET search_path",
-        ));
-    }
+    refuse_change_in_body(conn, "search_path")?;
     let path = schemas_of_search_path(parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?);
     session_state(conn)?.mutate(conn, |settings| {
         settings.set_search_path(Some(path.clone()), scope);
@@ -3315,6 +3309,18 @@ pub(crate) fn set_role(
     value: Option<&str>,
     scope: SettingScope,
 ) -> Result<String> {
+    // PostgreSQL says this in GUC_NOT_WHILE_SEC_REST of guc.c.
+    if conn
+        .running_function()
+        .is_some_and(|function| function.has_own_role)
+    {
+        return Err(sqlstate_error(
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
+            "cannot set parameter \"role\" within security-definer function",
+            None,
+        ));
+    }
+    refuse_change_in_body(conn, "role")?;
     let role = match value.filter(|name| *name != "none") {
         None => None,
         Some(name) => {
@@ -3339,6 +3345,19 @@ pub(crate) fn set_role(
     session_state(conn)?.mutate(conn, |settings| settings.set_role(role, scope));
     conn.set_current_role(role_id);
     Ok(value.unwrap_or("none").to_owned())
+}
+
+/// Refuses a change of `parameter` in the body of a function or of a trigger.
+// FIXME(pg-plpgsql): core compiles all statements of a body before the body runs, for the role and
+// the search path that the body starts with. PostgreSQL plans each statement when it runs, with
+// the new value. Statements that core compiles when they run replace this refusal.
+fn refuse_change_in_body(conn: &Connection, parameter: &str) -> Result<()> {
+    if conn.running_function().is_some() || conn.runs_trigger() {
+        return Err(not_supported(format!(
+            "a change of {parameter} in a function"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn search_path_setting(conn: &Connection) -> Option<String> {

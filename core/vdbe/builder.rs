@@ -309,6 +309,8 @@ pub struct ProgramBuilder {
     pub(crate) trigger: Option<Arc<Trigger>>,
     /// See [PreparedProgram::function_settings].
     pub(crate) function_settings: Option<Box<crate::dialect::FunctionSettings>>,
+    /// The volatility of the function whose body the program is.
+    pub(crate) function_volatility: Option<crate::dialect::FunctionVolatility>,
     pub(crate) table_reference_counter: TableRefIdCounter,
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
@@ -915,6 +917,7 @@ impl ProgramBuilder {
             emitted_extra_write: false,
             trigger,
             function_settings: None,
+            function_volatility: None,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
             next_cte_id: 0,
@@ -2936,6 +2939,7 @@ impl ProgramBuilder {
             checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             function_settings: self.function_settings.take(),
+            function_volatility: self.function_volatility,
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,
             prepare_context,

@@ -5,7 +5,9 @@
 //! that libpg_query contains, which gives the parse tree of the function.
 //! The frontend decides from the tree which bodies tursopg can run.
 
-use pg_query::protobuf::{a_const, node, Node, PLpgSqlExpr, PLpgSqlFunction};
+use pg_query::protobuf::{
+    a_const, node, Node, PLpgSqlExpr, PLpgSqlFunction, SelectStmt, SubLink, SubLinkType,
+};
 use turso_ast as ast;
 
 use crate::pg_query;
@@ -226,11 +228,71 @@ fn is_empty_string(literal: &str) -> bool {
     )
 }
 
+/// The SQL statement `expr` of a function in PL/pgSQL, as the parser reads it
+/// and as the translator translates it: a SELECT, INSERT, UPDATE or DELETE.
+/// None for a statement of another kind, such as CREATE TABLE.
+pub fn statement(expr: &PLpgSqlExpr) -> Result<Option<(Node, ast::Stmt)>, ParseError> {
+    let parsed = parse(expr)?;
+    let node = match parsed.protobuf.stmts.as_slice() {
+        [statement] => statement.stmt.as_deref(),
+        _ => None,
+    };
+    let Some(node) = node.filter(|node| {
+        matches!(
+            node.node,
+            Some(
+                node::Node::SelectStmt(_)
+                    | node::Node::InsertStmt(_)
+                    | node::Node::UpdateStmt(_)
+                    | node::Node::DeleteStmt(_)
+            )
+        )
+    }) else {
+        return Ok(None);
+    };
+    let statement = PostgreSQLTranslator::new().translate(&parsed)?;
+    let is_query = matches!(
+        statement,
+        ast::Stmt::Select(_)
+            | ast::Stmt::Insert { .. }
+            | ast::Stmt::Update(_)
+            | ast::Stmt::Delete { .. }
+    );
+    Ok(is_query.then(|| (node.clone(), statement)))
+}
+
+/// The query `select` as an expression: the one value of its one row, or NULL
+/// when it has no row. PL/pgSQL reads `x := a FROM t` and `RETURN a FROM t` so.
+fn query_value(select: &SelectStmt) -> Result<(Node, ast::Expr), ParseError> {
+    let node = Node {
+        node: Some(node::Node::SubLink(Box::new(SubLink {
+            sub_link_type: SubLinkType::ExprSublink.into(),
+            subselect: Some(Box::new(Node {
+                node: Some(node::Node::SelectStmt(Box::new(select.clone()))),
+            })),
+            ..SubLink::default()
+        }))),
+    };
+    let value = PostgreSQLTranslator::new().translate_expr(&node)?;
+    Ok((node, value))
+}
+
 /// [selected_value], as the parser reads it and as the translator translates
-/// it.
+/// it. An expression that is a query with FROM or another clause is a
+/// subquery.
 pub fn value(expr: &PLpgSqlExpr) -> Result<Option<(Node, ast::Expr)>, ParseError> {
     let Some(node) = selected_value(expr)? else {
-        return Ok(None);
+        let parsed = parse(expr)?;
+        let statement = match parsed.protobuf.stmts.as_slice() {
+            [statement] => statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()),
+            _ => None,
+        };
+        return match statement {
+            Some(node::Node::SelectStmt(select)) if select.target_list.len() == 1 => {
+                query_value(select).map(Some)
+            }
+            _ => Ok(None),
+        };
     };
     let value = PostgreSQLTranslator::new().translate_expr(&node)?;
     Ok(Some((node, value)))
@@ -254,8 +316,8 @@ pub struct Assignment {
     /// variable or field.
     pub indirection: Vec<Node>,
     /// The value, as the parser reads it and as the translator translates
-    /// it. None when the value is a query with other clauses than its one
-    /// value, as in `NEW.b := v FROM t`, or with more than one value.
+    /// it. A query with other clauses than its one value, as in
+    /// `NEW.b := v FROM t`, is a subquery. None for more than one value.
     pub value: Option<(Node, ast::Expr)>,
 }
 
@@ -287,7 +349,10 @@ pub fn assignment(expr: &PLpgSqlExpr) -> Result<Assignment, ParseError> {
             value.clone(),
             PostgreSQLTranslator::new().translate_expr(value)?,
         )),
-        None => None,
+        None => match assignment.val.as_deref() {
+            Some(select) if select.target_list.len() == 1 => Some(query_value(select)?),
+            _ => None,
+        },
     };
     Ok(Assignment {
         indirection: indirection.to_vec(),

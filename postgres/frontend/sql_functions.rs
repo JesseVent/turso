@@ -902,6 +902,7 @@ impl Definition {
                     &function,
                     &parameters,
                     return_type == VOIDOID,
+                    volatility,
                 )?)
             }
         };
