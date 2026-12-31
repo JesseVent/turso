@@ -43,6 +43,22 @@ use expression::{Expression, VariableRead};
 #[derive(Debug, Clone)]
 pub(crate) struct TriggerFunction {
     body: Vec<Statement>,
+    /// The TG_ variables that the body assigns. The body keeps each in a
+    /// variable, whose value is the value of the TG_ variable when the body
+    /// starts.
+    assigned_trigger_variables: Vec<AssignedTriggerVariable>,
+}
+
+/// A TG_ variable that the body of a trigger function assigns.
+#[derive(Debug, Clone)]
+struct AssignedTriggerVariable {
+    /// The number of the datum of the variable (see [Variable::dno]).
+    dno: i32,
+    name: String,
+    /// The name of the type of the variable in pg_catalog.
+    type_name: String,
+    /// The promise of the variable, which names its value.
+    promise: PLpgSqlPromiseType,
 }
 
 /// A statement of a trigger function that tursopg runs.
@@ -284,11 +300,19 @@ pub(crate) fn write_trigger_body(
         values.trigger.for_each_row(),
         "tursopg stores only triggers for each row in pg_trigger"
     );
-    let scope = BodyScope {
+    let mut scope = BodyScope {
         volatility,
         values,
         variables: Vec::new(),
     };
+    for variable in &function.assigned_trigger_variables {
+        let ty = variable_type(&variable.type_name, builder)?;
+        let body_variable = builder.declare_variable(&variable.name, ty);
+        let value = expression::trigger_variable_value(variable.promise, values)?;
+        builder.append_variable_assignment(body_variable, value)?;
+        let read = builder.variable(body_variable);
+        scope.variables.push((variable.dno, body_variable, read));
+    }
     write_statements(&function.body, &scope, builder)?;
     // PostgreSQL accepts a body that can get to its end without RETURN, and
     // fails when a row gets there.
@@ -656,10 +680,63 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
         function,
         blocks: Vec::new(),
     };
-    let block = compile_block(&scope, block)?;
+    let body = compile_block(&scope, block)?;
     Ok(TriggerFunction {
-        body: vec![Statement::Block(block)],
+        body: vec![Statement::Block(body)],
+        assigned_trigger_variables: assigned_trigger_variables(function, block)?,
     })
+}
+
+/// The TG_ variables that the statements of `block`, the body of `function`,
+/// assign.
+fn assigned_trigger_variables(
+    function: &PLpgSqlFunction,
+    block: &PLpgSqlStmtBlock,
+) -> Result<Vec<AssignedTriggerVariable>> {
+    // An assignment can be in a statement of any kind, so the walk reads the
+    // tree as JSON.
+    let tree = serde_json::to_value(block).map_err(|error| {
+        LimboError::InternalError(format!("a PL/pgSQL block does not serialize: {error}"))
+    })?;
+    let mut targets = Vec::new();
+    for_each_field(&tree, &mut |name, field| {
+        if name == "StmtAssign" {
+            targets.extend(field["varno"].as_i64());
+        }
+    });
+    let mut variables: Vec<AssignedTriggerVariable> = Vec::new();
+    for dno in targets {
+        let Ok(dno) = i32::try_from(dno) else {
+            continue;
+        };
+        let variable = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| function.datums.get(dno))
+            .and_then(|datum| match datum.node.as_ref()? {
+                Datum::Var(variable) => Some(variable),
+                _ => None,
+            });
+        let Some(variable) = variable else {
+            continue;
+        };
+        if variable.promise() == PLpgSqlPromiseType::PlpgsqlPromiseNone
+            || variables.iter().any(|assigned| assigned.dno == dno)
+        {
+            continue;
+        }
+        let type_name = variable
+            .datatype
+            .as_ref()
+            .map(|datatype| datatype.typname.clone())
+            .ok_or_else(|| LimboError::InternalError("a TG_ variable without a type".into()))?;
+        variables.push(AssignedTriggerVariable {
+            dno,
+            name: variable.refname.clone(),
+            type_name,
+            promise: variable.promise(),
+        });
+    }
+    Ok(variables)
 }
 
 /// The variables that an expression of a trigger function can read at a
@@ -705,7 +782,7 @@ impl<'a> Scope<'a> {
                             if variable.refname == *name
                                 && variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone =>
                         {
-                            Some(VariableRead::Trigger(variable.promise()))
+                            Some(VariableRead::Trigger(variable.dno, variable.promise()))
                         }
                         _ => None,
                     })
@@ -867,7 +944,11 @@ fn compile_assignment(scope: &Scope<'_>, stmt: &PLpgSqlStmtAssign) -> Result<Sta
         .blocks
         .iter()
         .any(|(_, variables)| variables.contains(&stmt.varno));
-    if let (Some(Datum::Var(variable)), true) = (target, declared) {
+    let is_trigger_variable = matches!(
+        target,
+        Some(Datum::Var(variable)) if variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone
+    );
+    if let (Some(Datum::Var(variable)), true) = (target, declared || is_trigger_variable) {
         if !assignment.indirection.is_empty() {
             return Err(not_supported("an assignment to an element of an array"));
         }
@@ -1519,12 +1600,9 @@ mod expression {
     pub(super) enum VariableRead {
         /// A variable that a block declares, with the number of its datum.
         Declared(i32),
-        /// The TG_ variable with this promise, whose value is a constant.
-        // FIXME(pg-plpgsql-variables): PostgreSQL keeps each TG_ variable in
-        // a variable of the function, which an assignment can change, and
-        // tursopg refuses such an assignment. Variables of the body of a
-        // trigger replace these constants.
-        Trigger(PLpgSqlPromiseType),
+        /// The TG_ variable with this datum and this promise. Its value is a
+        /// constant, unless the body assigns it.
+        Trigger(i32, PLpgSqlPromiseType),
     }
 
     impl Expression {
@@ -1634,7 +1712,16 @@ mod expression {
                 };
                 *expr = match read {
                     VariableRead::Declared(dno) => scope.variable(dno).1.clone(),
-                    VariableRead::Trigger(promise) => variable_value(promise, scope.values)?,
+                    VariableRead::Trigger(dno, promise) => {
+                        match scope
+                            .variables
+                            .iter()
+                            .find(|(variable, ..)| *variable == dno)
+                        {
+                            Some((_, _, read)) => read.clone(),
+                            None => trigger_variable_value(promise, scope.values)?,
+                        }
+                    }
                 };
                 Ok(WalkControl::SkipChildren)
             })?;
@@ -1659,7 +1746,7 @@ mod expression {
     /// The value of the TG_ variable with the promise `promise` for the
     /// trigger of `values`, as a constant of the type of the variable in
     /// PostgreSQL.
-    fn variable_value(
+    pub(super) fn trigger_variable_value(
         promise: PLpgSqlPromiseType,
         values: &TriggerValues<'_>,
     ) -> Result<ast::Expr> {
