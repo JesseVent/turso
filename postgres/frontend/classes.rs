@@ -1550,7 +1550,7 @@ impl Catalog for PostgresCatalog {
         statement
             .parsed::<CatalogStatement>()
             .expect("the frontend makes each statement for its catalog")
-            .emit(program, ctx)
+            .emit(program, ctx, statement.sql())
     }
 
     fn emit_access(

@@ -24,12 +24,13 @@ impl CatalogStatement {
         ast::Stmt::DialectCatalog(ast::DialectStatement::new(sql, self))
     }
 
-    /// Checks the statement and emits the bytecode that writes the catalog rows. Returns whether
-    /// the statement changes the catalog.
+    /// Checks the statement and emits the bytecode that writes the catalog rows. `sql` is the text
+    /// of the statement. Returns whether the statement changes the catalog.
     pub(crate) fn emit(
         &self,
         program: &mut ProgramBuilder,
         ctx: &CmdContext<'_>,
+        sql: &str,
     ) -> turso_core::Result<bool> {
         match self {
             Self::CreateFunction(stmt) => {
@@ -37,7 +38,7 @@ impl CatalogStatement {
                 Ok(true)
             }
             Self::DropFunction(stmt) => function_catalog::emit_drop_function(program, ctx, stmt),
-            Self::Type(stmt) => user_types::emit_type_statement(program, ctx, stmt),
+            Self::Type(stmt) => user_types::emit_type_statement(program, ctx, stmt, sql),
         }
     }
 }
