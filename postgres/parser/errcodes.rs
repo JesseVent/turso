@@ -17,6 +17,9 @@ pub const ERRCODE_FEATURE_NOT_SUPPORTED: &str = "0A000";
 // Class 0L - Invalid Grantor
 pub const ERRCODE_INVALID_GRANT_OPERATION: &str = "0LP01";
 
+// Class 20 - Case Not Found
+pub const ERRCODE_CASE_NOT_FOUND: &str = "20000";
+
 // Class 21 - Cardinality Violation
 pub const ERRCODE_CARDINALITY_VIOLATION: &str = "21000";
 

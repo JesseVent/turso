@@ -155,9 +155,9 @@ In the PostgreSQL frontend, `CREATE TRIGGER name BEFORE { INSERT | UPDATE |
 DELETE } ON table FOR EACH ROW EXECUTE FUNCTION f(arguments)` stores a trigger
 that executes a PL/pgSQL trigger function in `pg_catalog.pg_trigger`. A
 statement that fires the trigger runs the function for each row. The function
-can assign to columns of `NEW`, as in `NEW.updated_at := now()`, run `IF`,
-fail the statement with `RAISE EXCEPTION`, read the TG_ variables, such as
-`TG_OP`, and return `NEW`, `OLD` or `NULL`.
+can assign to columns of `NEW`, as in `NEW.updated_at := now()`, run `IF`
+and `CASE`, fail the statement with `RAISE EXCEPTION`, read the TG_ variables,
+such as `TG_OP`, and return `NEW`, `OLD` or `NULL`.
 The `RETURN` that ends it decides what the statement does with the row, as in
 PostgreSQL: `NULL` skips the row, and
 `OLD` makes an `UPDATE` write the old row. On a table with an integer primary
