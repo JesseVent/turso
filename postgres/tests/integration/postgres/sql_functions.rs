@@ -116,6 +116,42 @@ fn a_statement_that_changes_no_object_lets_another_connection_commit() {
     );
 }
 
+/// The first statement of the block that changes or reads something starts the snapshot. So the
+/// block sees what another connection committed before that statement.
+#[test]
+fn a_statement_that_changes_no_object_starts_no_snapshot_in_a_block() {
+    for no_change in [
+        "DROP FUNCTION IF EXISTS missing()",
+        "DROP TYPE IF EXISTS missing",
+        "DROP DOMAIN IF EXISTS missing",
+    ] {
+        for change in ["INSERT INTO t VALUES (1)", "CREATE TABLE u (a int)"] {
+            let db = TempDatabase::builder().build();
+            let conn = db.connect_postgres();
+            let other = db.connect_postgres();
+            other.execute("CREATE TABLE t (a int)").unwrap();
+
+            conn.execute("BEGIN").unwrap();
+            conn.execute(no_change).unwrap();
+            other.execute(change).unwrap();
+            for sql in [
+                "CREATE TYPE mood AS ENUM ('ok')",
+                "INSERT INTO t VALUES (2)",
+                "COMMIT",
+            ] {
+                conn.execute(sql).unwrap_or_else(|error| {
+                    panic!("{sql} after {no_change} and {change}: {error}")
+                });
+            }
+
+            assert_eq!(
+                query(&conn, "SELECT count(*) FROM pg_type WHERE typname = 'mood'"),
+                [[Value::from_i64(1)]]
+            );
+        }
+    }
+}
+
 #[test]
 fn functions_are_stored_in_the_database_file() {
     let db = TempDatabase::builder().build();
