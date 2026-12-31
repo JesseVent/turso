@@ -39,7 +39,7 @@ use turso_pg_parser::pg_query::protobuf::{
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility, SqlFunctionParameter};
 
-use crate::error::{not_supported, sql_parse_error, sqlstate_error, sqlstate_error_with_hint};
+use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 use expression::{Expression, VariableRead};
 
 /// A trigger function in the form that tursopg runs: the statements of its
@@ -100,6 +100,8 @@ enum Statement {
     /// The end of a CASE without ELSE when no WHEN part matches, which ends
     /// the function with the error 20000.
     CaseNotFound,
+    /// A SELECT without INTO, which ends the function with the error 42601.
+    NoDestination,
     Block(Block),
     Query(Query),
 }
@@ -110,7 +112,11 @@ impl Statement {
     fn ends(&self) -> bool {
         match self {
             Self::Assign(_) | Self::AssignVariable(_) | Self::Query(_) => false,
-            Self::Return(_) | Self::ReturnValue(_) | Self::Raise(_) | Self::CaseNotFound => true,
+            Self::Return(_)
+            | Self::ReturnValue(_)
+            | Self::Raise(_)
+            | Self::CaseNotFound
+            | Self::NoDestination => true,
             Self::Block(block) => ends(&block.body),
             Self::If(stmt) => {
                 stmt.branches.iter().all(|(_, body)| ends(body)) && ends(&stmt.otherwise)
@@ -595,6 +601,24 @@ fn write_statements(
                 builder.set_names(&scope.names);
             }
             Statement::Query(query) => write_query(query, scope, builder)?,
+            Statement::NoDestination => builder.append_error(BodyError {
+                code: ERRCODE_SYNTAX_ERROR,
+                texts: vec![
+                    (
+                        ErrorField::Message,
+                        vec![TextPart::Fixed(
+                            "query has no destination for result data".to_string(),
+                        )],
+                    ),
+                    (
+                        ErrorField::Hint,
+                        vec![TextPart::Fixed(
+                            "If you want to discard the results of a SELECT, use PERFORM instead."
+                                .to_string(),
+                        )],
+                    ),
+                ],
+            })?,
             Statement::CaseNotFound => builder.append_error(BodyError {
                 code: ERRCODE_CASE_NOT_FOUND,
                 texts: vec![
@@ -1490,7 +1514,7 @@ fn compile_statement(scope: &Scope<'_>, statement: &PLpgSqlStmt) -> Result<State
         StatementNode::StmtIf(stmt) => Statement::If(compile_if(scope, stmt)?),
         StatementNode::StmtCase(stmt) => compile_case(scope, stmt)?,
         StatementNode::StmtRaise(stmt) => Statement::Raise(compile_raise(scope, stmt)?),
-        StatementNode::StmtExecsql(stmt) => Statement::Query(compile_sql_statement(scope, stmt)?),
+        StatementNode::StmtExecsql(stmt) => compile_sql_statement(scope, stmt)?,
         StatementNode::StmtPerform(stmt) => {
             let (statement, reads) = compile_query(scope, stmt.expr.as_ref())?;
             Statement::Query(Query {
@@ -1505,7 +1529,7 @@ fn compile_statement(scope: &Scope<'_>, statement: &PLpgSqlStmt) -> Result<State
 }
 
 /// Compiles the SQL statement `stmt` in `scope`, with the targets of its INTO.
-fn compile_sql_statement(scope: &Scope<'_>, stmt: &PLpgSqlStmtExecsql) -> Result<Query> {
+fn compile_sql_statement(scope: &Scope<'_>, stmt: &PLpgSqlStmtExecsql) -> Result<Statement> {
     let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
     let (statement, reads) = compile_query(scope, stmt.sqlstmt.as_ref())?;
     let datum = |dno: i32| {
@@ -1515,20 +1539,15 @@ fn compile_sql_statement(scope: &Scope<'_>, stmt: &PLpgSqlStmtExecsql) -> Result
             .and_then(|datum| datum.node.as_ref())
     };
     if !stmt.into {
-        // PostgreSQL fails when the statement runs.
         if matches!(statement, ast::Stmt::Select(_)) {
-            return Err(sqlstate_error_with_hint(
-                ERRCODE_SYNTAX_ERROR,
-                "query has no destination for result data",
-                "If you want to discard the results of a SELECT, use PERFORM instead.",
-            ));
+            return Ok(Statement::NoDestination);
         }
-        return Ok(Query {
+        return Ok(Statement::Query(Query {
             statement,
             reads,
             into: None,
             strict: false,
-        });
+        }));
     }
     let Some(Datum::Row(row)) = datum(stmt.target_dno) else {
         return Err(not_supported("INTO a variable of a row type"));
@@ -1554,12 +1573,12 @@ fn compile_sql_statement(scope: &Scope<'_>, stmt: &PLpgSqlStmtExecsql) -> Result
             _ => Err(not_supported(&format!("INTO {}", field.name))),
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Query {
+    Ok(Statement::Query(Query {
         statement,
         reads,
         into: Some(into),
         strict: stmt.strict,
-    })
+    }))
 }
 
 /// Compiles `expr`, an SQL statement in `scope`. Gives the statement, and what

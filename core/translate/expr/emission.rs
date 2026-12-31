@@ -163,6 +163,10 @@ pub fn process_returning_clause(
                         (None, Some(CompactString::from(name.as_str())))
                     }
                     Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A variable of a body. INTO takes the value by its position.
+                    None if crate::translate::select::reads_register(expr) => {
+                        (None, Some(CompactString::const_new("?column?")))
+                    }
                     // A dialect can name a column without a name after a
                     // scalar subquery in it.
                     None => (

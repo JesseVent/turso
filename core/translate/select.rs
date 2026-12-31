@@ -1651,6 +1651,15 @@ fn bind_result_columns(
                             Some(name),
                         )
                     }
+                    // The name read a variable of a body, not a column.
+                    None if reads_register(&expr) => {
+                        let name = written_name.unwrap_or_else(|| "?column?".into());
+                        (
+                            None,
+                            resolver.typing.replaced_column_name(&name),
+                            Some(name),
+                        )
+                    }
                     None => {
                         // A dialect can name a column without a name after a
                         // scalar subquery in it. Binding the expression added
@@ -1692,6 +1701,11 @@ fn bind_result_columns(
     }
     Ok(())
 }
+/// Whether `expr` reads a value that a register holds, such as a variable of a body.
+pub(super) fn reads_register(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Typed(typed) if matches!(**typed, ast::Typed::ExecParam { .. }))
+}
+
 /// The named windows of `window_clause` that a result column or an ORDER BY
 /// term of the query uses, with their bases resolved.
 ///

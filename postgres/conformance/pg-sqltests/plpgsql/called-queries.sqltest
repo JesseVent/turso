@@ -364,3 +364,62 @@ test variable-in-a-query-of-a-trigger-function {
 expect {
     dan like bob
 }
+
+# A variable alone is a result column, at each level of a query.
+@setup people
+test variable-as-a-result-column {
+    CREATE FUNCTION f(p text, n int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        a text;
+        b text;
+        c int;
+        d text;
+    BEGIN
+        SELECT p, $2 INTO a, c;
+        SELECT q.p INTO b FROM (SELECT p FROM person WHERE id = n) q;
+        WITH w AS (SELECT p AS one, f.n) SELECT w.one || w.n INTO d FROM w;
+        RETURN a || c || b || d || (SELECT p) || (SELECT p UNION SELECT p);
+    END $$;
+    SELECT f('x', 2);
+}
+expect {
+    x2xx2xx
+}
+
+test variable-in-returning-and-insert-select {
+    CREATE TABLE t (a text, b text);
+    CREATE FUNCTION f(p text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        x text;
+        y text;
+    BEGIN
+        INSERT INTO t SELECT p, p;
+        INSERT INTO t (a) VALUES (p) RETURNING p, a INTO x, y;
+        DELETE FROM t WHERE b = p RETURNING p INTO x;
+        RETURN x || y;
+    END $$;
+    SELECT f('k');
+    SELECT a, b IS NULL FROM t;
+}
+expect {
+    kk
+    k|t
+}
+
+# The error comes when the SELECT runs, and not when the function is made.
+@setup people
+test select-without-into {
+    CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql AS $$
+    BEGIN
+        IF n > 1 THEN
+            SELECT id FROM person;
+        END IF;
+        RETURN n;
+    END $$;
+    SELECT f(1);
+    SELECT f(2);
+}
+@sqlstate 42601
+expect error {
+    query has no destination for result data
+}
