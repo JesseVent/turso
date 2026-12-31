@@ -75,6 +75,9 @@ pub const ERRCODE_INVALID_SQL_STATEMENT_NAME: &str = "26000";
 // Class 2B - Dependent Privilege Descriptors Still Exist
 pub const ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
 
+// Class 2F - SQL Routine Exception
+pub const ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT: &str = "2F005";
+
 // Class 3B - Savepoint Exception
 pub const ERRCODE_S_E_INVALID_SPECIFICATION: &str = "3B001";
 

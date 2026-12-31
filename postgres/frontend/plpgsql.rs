@@ -18,7 +18,8 @@ use turso_core::schema::{BTreeTable, Column, Trigger};
 use turso_core::trigger_body::{BodyError, ErrorField, IfNull, TextPart, TriggerBodyBuilder};
 use turso_core::{LimboError, Result};
 use turso_pg_parser::errcodes::{
-    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION,
+    ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT, ERRCODE_UNDEFINED_COLUMN,
 };
 use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
@@ -149,7 +150,20 @@ pub(crate) fn write_trigger_body(
         trigger.time == TriggerTime::Before,
         "tursopg stores only BEFORE triggers in pg_trigger"
     );
-    write_statements(&function.body, volatility, trigger, builder)
+    write_statements(&function.body, volatility, trigger, builder)?;
+    // PostgreSQL accepts a body that can get to its end without RETURN, and
+    // fails when a row gets there.
+    if !ends(&function.body) {
+        let message = "control reached end of trigger procedure without RETURN";
+        builder.append_error(BodyError {
+            code: ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
+            texts: vec![(
+                ErrorField::Message,
+                vec![TextPart::Fixed(message.to_string())],
+            )],
+        })?;
+    }
+    Ok(())
 }
 
 /// Writes `statements`, a list of statements of the body of `trigger`, whose
@@ -338,11 +352,6 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
         return Err(not_supported("an EXCEPTION section"));
     }
     let body = compile_statements(function, &block.body)?;
-    // PostgreSQL accepts a body that can end without RETURN, and fails with
-    // 2F005 when the function gets to its end. tursopg refuses it.
-    if !ends(&body) {
-        return Err(not_supported("a body that can end without RETURN"));
-    }
     Ok(TriggerFunction { body })
 }
 
