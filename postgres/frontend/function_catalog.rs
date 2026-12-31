@@ -19,15 +19,18 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::{CatalogApply, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Value};
-use turso_pg_catalog::{CatalogTable as _, PgProc};
+use turso_core::{
+    CatalogApply, CmdContext, DropSchema, Insn, LimboError, Numeric, ProgramBuilder, Value,
+};
+use turso_pg_catalog::{CatalogTable as _, PgNamespace, PgProc};
 use turso_pg_parser::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_parser::translator::{PgCreateFunctionStmt, PgDropFunctionStmt};
 
 use crate::catalog_writer::{CatalogWriter, RowRegs};
-use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
+use crate::depends::{self, Address, Dependency, DependencyKind, ObjectAddress, Oid as DependOid};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
+use crate::namespace::namespace_oid;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::roles::stored_role_id;
 use crate::schema_init::TableInit;
@@ -352,22 +355,38 @@ pub(crate) fn emit_drop_function(
     Ok(!oids.is_empty())
 }
 
-/// Emits the bytecode that deletes the functions of schema `namespace`,
-/// which `DROP SCHEMA ... CASCADE` drops.
+/// Emits the bytecode that deletes the functions of `schema`, which `DROP SCHEMA ... CASCADE`
+/// drops. Fails if another object depends on the schema or on one of the functions. With
+/// CASCADE, the frontend already dropped the other objects of the schema that it found, so an
+/// object that is left in the schema is one that another connection created since then.
 pub(crate) fn emit_drop_schema_functions(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    namespace: NamespaceId,
+    schema: &DropSchema<'_>,
 ) -> turso_core::Result<()> {
-    let oids: Vec<i64> = schema_state(ctx.schema)
-        .map(|state| {
-            state
-                .functions
-                .in_namespace(namespace)
-                .map(|function| function.oid)
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(state) = schema_state(ctx.schema) else {
+        return Ok(());
+    };
+    let oids: Vec<i64> = state
+        .functions
+        .in_namespace(schema.id)
+        .map(|function| function.oid)
+        .collect();
+    let namespace = namespace_oid(schema.id);
+    let mut dropped = vec![Address::whole(i64::from(PgNamespace::OID), namespace)];
+    // The frontend sets a removal scope only for CASCADE.
+    if ctx.connection.removal_scope().is_some() {
+        dropped.extend(
+            oids.iter()
+                .map(|&oid| Address::whole(i64::from(PgProc::OID), oid)),
+        );
+    }
+    depends::refuse_drop_with_dependents(
+        ctx.connection,
+        state,
+        &format!("schema {}", schema.name),
+        &state.depends.dependents(&dropped),
+    )?;
     emit_delete_functions(program, ctx.schema, &oids)
 }
 

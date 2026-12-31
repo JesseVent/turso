@@ -1137,8 +1137,8 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
-    /// the schema.
+    /// One statement of `DROP SCHEMA schema CASCADE`. `scope` is the namespace
+    /// of the schema.
     DropSchema {
         schema: String,
         scope: RemovalScope,
@@ -3471,27 +3471,14 @@ fn drop_schema_commands(
         }
         return Err(undefined_schema(&name));
     }
-    let objects = schema_objects(conn, &name)?;
+    // Without CASCADE, the catalog refuses a schema that has objects when core compiles
+    // DROP SCHEMA.
+    let objects = if stmt.cascade {
+        schema_objects(conn, &name)?
+    } else {
+        Vec::new()
+    };
     let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
-    let has_functions = sql_functions::schema_has_functions(conn, namespace);
-    if !stmt.cascade && (!objects.is_empty() || has_functions) {
-        return Err(sqlstate_error(
-            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            format!("cannot drop schema \"{name}\" because other objects depend on it"),
-            None,
-        ));
-    }
-
-    if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
-                 schema depends on an object of the schema: {dependent}"
-            ),
-            None,
-        ));
-    }
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -3527,9 +3514,13 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema {
-            schema: name,
-            scope: RemovalScope::Namespace(namespace),
+        context: if stmt.cascade {
+            CommandContext::DropSchema {
+                schema: name,
+                scope: RemovalScope::Namespace(namespace),
+            }
+        } else {
+            CommandContext::Default
         },
     });
     Ok(commands)
@@ -3929,11 +3920,13 @@ fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> Limb
     if crate::error::sqlstate(&error) != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST {
         return error;
     }
+    let report = crate::error::ErrorReport::from(&error);
     sqlstate_error(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
-             depends on an object of the schema: {error}"
+             depends on an object of the schema: {}",
+            report.detail.unwrap_or(report.message)
         ),
         None,
     )
@@ -4141,7 +4134,10 @@ fn bind_copy_row(stmt: &mut crate::Statement, row: &[Option<String>]) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{open_database_with_io, PgConnection};
+    use super::{
+        frontend_stmt, noop_statement, open_database_with_io, CommandTag, DeferredExecution,
+        DeferredOperation, PgConnection,
+    };
     use crate::PostgresDialect;
     use std::sync::Arc;
     use turso_core::{
@@ -5730,6 +5726,100 @@ mod tests {
         assert!(error.contains("no schema has been selected"), "{error}");
         later.execute("CREATE SCHEMA public").unwrap();
         later.execute("CREATE TABLE t (x int)").unwrap();
+    }
+
+    #[test]
+    fn drop_schema_cascade_sees_a_new_object_that_uses_a_function_of_the_schema() {
+        for (create, insert) in [
+            (
+                "CREATE TABLE u (a int DEFAULT s.f())",
+                "INSERT INTO u DEFAULT VALUES",
+            ),
+            (
+                "CREATE TABLE s.u (a int DEFAULT s.f())",
+                "INSERT INTO s.u DEFAULT VALUES",
+            ),
+            (
+                "CREATE INDEX i ON t ((a + s.f()))",
+                "INSERT INTO t VALUES (1)",
+            ),
+        ] {
+            let (conn, error) = drop_schema_next_to(
+                &[
+                    "CREATE SCHEMA s",
+                    "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'",
+                    "CREATE TABLE t (a int)",
+                ],
+                "DROP SCHEMA s CASCADE",
+                create,
+            );
+
+            assert_eq!(error, Some("0A000"), "{create}");
+            conn.execute(insert).unwrap();
+            conn.execute("SELECT s.f()").unwrap();
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_object_of_the_schema() {
+        for (create, read) in [
+            ("CREATE TABLE s.t (a int)", "SELECT a FROM s.t"),
+            ("CREATE SEQUENCE s.q", "SELECT nextval('s.q')"),
+            ("CREATE TYPE s.m AS ENUM ('x')", "SELECT 'x'::s.m"),
+            ("CREATE DOMAIN s.d AS int", "SELECT 1::s.d"),
+        ] {
+            for (drop, sqlstate) in [
+                ("DROP SCHEMA s", "2BP01"),
+                ("DROP SCHEMA s CASCADE", "0A000"),
+            ] {
+                let (conn, error) = drop_schema_next_to(&["CREATE SCHEMA s"], drop, create);
+
+                assert_eq!(error, Some(sqlstate), "{drop} next to {create}");
+                conn.execute(read).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn drop_schema_sees_a_new_function_of_the_schema() {
+        let (conn, error) = drop_schema_next_to(
+            &["CREATE SCHEMA s"],
+            "DROP SCHEMA s",
+            "CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        );
+
+        assert_eq!(error, Some("2BP01"));
+        conn.execute("SELECT s.f()").unwrap();
+    }
+
+    /// Runs `sql`, a `DROP SCHEMA`, on a connection that ran `before`. Another connection runs
+    /// `meanwhile` after the frontend made the list of the commands of `sql`, and before the
+    /// first of them runs. Returns the first connection, and the SQLSTATE of the error of `sql`.
+    fn drop_schema_next_to(
+        before: &[&str],
+        sql: &str,
+        meanwhile: &str,
+    ) -> (PgConnection, Option<&'static str>) {
+        let (_, db) =
+            crate::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
+                .unwrap();
+        let conn = PgConnection::connect(&db).unwrap();
+        for sql in before {
+            conn.execute(*sql).unwrap();
+        }
+        let parse_result = turso_pg_parser::parse(sql).unwrap();
+        let mut execution = DeferredExecution::new(
+            &conn.inner,
+            DeferredOperation::Frontend(frontend_stmt(sql, &parse_result).unwrap().unwrap()),
+            CommandTag::of(&parse_result),
+        );
+        execution.start().unwrap();
+        let other = PgConnection::connect(&db).unwrap();
+        other.execute(meanwhile).unwrap();
+        let mut stmt =
+            crate::Statement::with_deferred(noop_statement(conn.inner()).unwrap(), execution);
+        let result = stmt.run_ignore_rows();
+        (conn, result.err().map(|error| error.sqlstate))
     }
 
     #[test]
