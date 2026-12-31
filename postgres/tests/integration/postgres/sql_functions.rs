@@ -268,12 +268,12 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
     }
 }
 
-/// CREATE FUNCTION refuses a PL/pgSQL function that is not a trigger
-/// function. Thus, only a damaged database can contain this type of
-/// function. The test makes a damaged database. First, the test creates an
-/// SQL function. Then the test replaces the statement of this function in
-/// `__turso_internal_functions` with the statement of a PL/pgSQL function
-/// that returns int. Opening the database again fails with XX001.
+/// CREATE FUNCTION refuses a PL/pgSQL function whose body has a loop. Thus,
+/// only a damaged database can contain this type of function. The test makes
+/// a damaged database. First, the test creates an SQL function. Then the test
+/// replaces the statement of this function in `__turso_internal_functions`
+/// with the statement of a PL/pgSQL function that has a loop. Opening the
+/// database again fails with XX001.
 #[test]
 fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
     let db = TempDatabase::builder().build();
@@ -284,7 +284,7 @@ fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
     db.connect_limbo()
         .prepare_engine_schema_statement(
             "UPDATE __turso_internal_functions SET sql = 'CREATE FUNCTION answer() \
-             RETURNS int LANGUAGE plpgsql AS ''BEGIN RETURN 42; END'''",
+             RETURNS int LANGUAGE plpgsql AS ''BEGIN LOOP RETURN 42; END LOOP; END'''",
         )
         .unwrap()
         .run_ignore_rows()
@@ -292,13 +292,18 @@ fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
 
     let error = reopen_error(db);
     assert_eq!(error.sqlstate, "XX001", "{error}");
-    assert!(error.to_string().contains("is in PL/pgSQL"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("the stored definition of function answer cannot be read"),
+        "{error}"
+    );
 }
 
 /// CREATE FUNCTION refuses a trigger function whose body tursopg cannot
 /// run, so only a damaged database contains one. The test makes a damaged
 /// database: it replaces the statement of a trigger function in
-/// `__turso_internal_functions` with a statement whose body has PERFORM.
+/// `__turso_internal_functions` with a statement whose body has a loop.
 /// Opening the database again fails with XX001.
 #[test]
 fn a_trigger_function_row_with_a_body_that_tursopg_cannot_run_is_corrupt() {
@@ -312,7 +317,7 @@ fn a_trigger_function_row_with_a_body_that_tursopg_cannot_run_is_corrupt() {
     db.connect_limbo()
         .prepare_engine_schema_statement(
             "UPDATE __turso_internal_functions SET sql = 'CREATE FUNCTION keep_row() \
-             RETURNS trigger LANGUAGE plpgsql AS ''BEGIN PERFORM 1; RETURN NEW; END'''",
+             RETURNS trigger LANGUAGE plpgsql AS ''BEGIN LOOP RETURN NEW; END LOOP; END'''",
         )
         .unwrap()
         .run_ignore_rows()
@@ -334,7 +339,6 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     for sql in [
-        "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
         "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1'",
