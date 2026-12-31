@@ -8771,6 +8771,10 @@ pub struct FunctionDefinition {
     /// What the body is, by the language of the function.
     pub body: FunctionBody,
     pub hints: FunctionPlannerHints,
+    /// SECURITY DEFINER.
+    pub security_definer: bool,
+    /// The names of `SET search_path = ...`.
+    pub search_path: Option<Vec<String>>,
 }
 
 /// What the body of a function is, by the language of the function.
@@ -8943,6 +8947,8 @@ fn function_definition(
     let mut is_plpgsql = false;
     let mut volatility = FunctionVolatility::Volatile;
     let mut hints = FunctionPlannerHints::default();
+    let mut security_definer = false;
+    let mut search_path = None;
     for option in &create.options {
         let Some(Node::DefElem(option)) = &option.node else {
             continue;
@@ -8958,6 +8964,15 @@ fn function_definition(
                 }
             }
             "strict" => hints.strict = extract_def_elem_bool(option),
+            "security" => security_definer = extract_def_elem_bool(option),
+            // As in PostgreSQL, the last SET of a parameter wins.
+            "set" => {
+                if let Some(Node::VariableSetStmt(set)) =
+                    option.arg.as_ref().and_then(|arg| arg.node.as_ref())
+                {
+                    search_path = crate::create_function::search_path(set);
+                }
+            }
             "leakproof" => hints.leakproof = extract_def_elem_bool(option),
             "parallel" => {
                 hints.parallel = match def_elem_string_val(option).as_deref() {
@@ -8994,6 +9009,8 @@ fn function_definition(
         source,
         body,
         hints,
+        security_definer,
+        search_path,
     })
 }
 

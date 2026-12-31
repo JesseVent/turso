@@ -2695,6 +2695,9 @@ pub struct PreparedProgram {
     checks_existing_rows: bool,
     /// If this Program is a trigger subprogram, a ref to the trigger is stored here.
     pub(crate) trigger: Option<Arc<Trigger>>,
+    /// What the program changes in the session while it runs, for the body of a
+    /// function that changes something.
+    pub(crate) function_settings: Option<Box<crate::dialect::FunctionSettings>>,
     /// Whether this program is a subprogram (trigger or FK action) that runs within a parent statement.
     is_subprogram: bool,
     /// Whether the schema this program was translated against has any

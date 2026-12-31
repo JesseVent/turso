@@ -1423,6 +1423,21 @@ fn wrap_as_inlinable_call(
         _ => None,
     };
     let Some((function, args, sql)) = sql_call else {
+        // FIXME(pg-plpgsql): the code of a stored expression has no place for a subprogram, and
+        // the text of the expression does not keep the function that it means. PostgreSQL calls
+        // the function there as in a query.
+        let is_stored = scope
+            .self_reference
+            .and_then(SelfReference::schema_expr_kind)
+            .is_some()
+            || scope.column_default;
+        if is_stored && runs_subprogram(typed, typer) {
+            return Err(LimboError::NotSupported(
+                "a call of a function whose body is a list of statements, in an index, a \
+                 generated column, a CHECK constraint or a DEFAULT, is not supported"
+                    .to_string(),
+            ));
+        }
         if typed_node_volatility(typed, typer) == crate::dialect::FunctionVolatility::Volatile {
             typing.count_volatile_call();
         }

@@ -3273,6 +3273,12 @@ fn discard_all(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The names of a search path that core looks up.
+pub(crate) fn schemas_of_search_path(mut path: Vec<String>) -> Vec<String> {
+    path.retain(|name| name != "$user" && !is_core_database_name(name));
+    path
+}
+
 /// `$user` stands for a schema named after the session user, which does
 /// not exist, so it is not a name that core looks up.
 pub(crate) fn set_search_path(
@@ -3280,8 +3286,14 @@ pub(crate) fn set_search_path(
     value: Option<&str>,
     scope: SettingScope,
 ) -> Result<String> {
-    let mut path = parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?;
-    path.retain(|name| name != "$user" && !is_core_database_name(name));
+    // FIXME(pg-guc-nesting): PostgreSQL gives the parameter its old value when a function with
+    // SET search_path ends. A stack of the values of each parameter replaces this refusal.
+    if conn.function_search_path().is_some() {
+        return Err(not_supported(
+            "a change of search_path in a function with SET search_path",
+        ));
+    }
+    let path = schemas_of_search_path(parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?);
     session_state(conn)?.mutate(conn, |settings| {
         settings.set_search_path(Some(path.clone()), scope);
         settings.set(SEARCH_PATH_SETTING, value.map(str::to_owned), scope);
@@ -3330,6 +3342,9 @@ pub(crate) fn set_role(
 }
 
 pub(crate) fn search_path_setting(conn: &Connection) -> Option<String> {
+    if let Some(path) = conn.function_search_path() {
+        return Some(path);
+    }
     conn.context::<PgSessionState>()?
         .setting(SEARCH_PATH_SETTING)
 }

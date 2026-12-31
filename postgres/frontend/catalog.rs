@@ -134,6 +134,39 @@ impl Dialect for PostgresDialect {
             "triggers are not supported".to_string(),
         ))
     }
+
+    fn compile_function_body(
+        &self,
+        schema: &Schema,
+        function: turso_core::ast::FunctionId,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        let function = crate::schema_state::schema_state(schema)
+            .and_then(|state| state.functions.by_oid(function.0))
+            .expect("the typer chose the function from this schema");
+        let body = function
+            .definition
+            .called_body()
+            .expect("only a function in PL/pgSQL runs as a subprogram");
+        crate::plpgsql::write_function_body(body, builder)
+    }
+
+    fn function_settings(
+        &self,
+        schema: &Schema,
+        function: turso_core::ast::FunctionId,
+    ) -> turso_core::dialect::FunctionSettings {
+        let function = crate::schema_state::schema_state(schema)
+            .and_then(|state| state.functions.by_oid(function.0))
+            .expect("the typer chose the function from this schema");
+        turso_core::dialect::FunctionSettings {
+            run_as: function
+                .definition
+                .security_definer
+                .then_some(function.owner),
+            search_path: function.definition.search_path.clone(),
+        }
+    }
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -2523,6 +2556,11 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 turso_pg_catalog::push_array(&names, &mut text);
                 Value::build_text(text)
             });
+            let settings = definition.search_path.as_ref().map_or(Value::Null, |path| {
+                let mut text = String::new();
+                turso_pg_catalog::push_array(&[format!("search_path={}", path.text)], &mut text);
+                Value::build_text(text)
+            });
             let oid = |oid: Oid| Value::from_i64(i64::from(oid));
             let flag = |flag: bool| Value::from_i64(i64::from(flag));
             let letter = |letter: char| Value::build_text(letter.to_string());
@@ -2537,7 +2575,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 oid(row.provariadic),                                     // provariadic
                 Value::from_i64(0),                                       // prosupport
                 letter(row.prokind),                                      // prokind
-                Value::from_i64(0),                                       // prosecdef
+                flag(definition.security_definer),                        // prosecdef
                 flag(row.proleakproof),                                   // proleakproof
                 flag(row.proisstrict),                                    // proisstrict
                 flag(row.proretset),                                      // proretset
@@ -2555,7 +2593,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::build_text(definition.source.clone()),             // prosrc
                 Value::Null,                                              // probin
                 Value::Null,                                              // prosqlbody
-                Value::Null,                                              // proconfig
+                settings,                                                 // proconfig
                 Value::Null,                                              // proacl
             ]
         })

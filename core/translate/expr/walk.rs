@@ -727,6 +727,15 @@ pub(super) fn expr_contains_function(
     Ok(found)
 }
 
+/// Whether `typed` is a call that runs a subprogram (see
+/// [crate::dialect::FunctionProperties::runs_as_subprogram]).
+pub(crate) fn runs_subprogram(
+    typed: &ast::Typed,
+    typer: &dyn crate::dialect::DialectTyper,
+) -> bool {
+    matches!(typed, ast::Typed::Func { function, .. } if typer.function_info(*function).runs_as_subprogram)
+}
+
 /// The volatility of the functions that a typed node runs itself. Its sub-expressions are checked
 /// separately.
 pub(crate) fn typed_node_volatility(

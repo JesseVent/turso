@@ -139,6 +139,10 @@ impl DialectTyper for PgTyper {
                 Some(crate::functions::PortFn::Sequence(sequence)) => Some(sequence),
                 _ => None,
             },
+            runs_as_subprogram: self
+                .catalog
+                .sql_function(function.0)
+                .is_some_and(|function| function.definition.called_body().is_some()),
             ..row
         }
     }

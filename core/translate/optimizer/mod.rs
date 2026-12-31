@@ -4796,17 +4796,22 @@ impl Optimizable for ast::Expr {
                 // checks fail only when a row needs the value. An ExecParam reads a register
                 // that the program writes, as Expr::Register does: a variable of a trigger body
                 // changes when the body assigns it.
-                let mut constant = !matches!(
-                    typed.as_ref(),
-                    ast::Typed::CaseTest { .. }
-                        | ast::Typed::CoerceToDomainValue { .. }
-                        | ast::Typed::CoerceToDomain { .. }
-                        | ast::Typed::Aggregate { .. }
-                        | ast::Typed::ExecParam { .. }
-                ) && crate::translate::expr::typed_node_volatility(
-                    typed,
-                    resolver.catalog.typer(),
-                ) == crate::dialect::FunctionVolatility::Immutable;
+                // A call of a subprogram is code with jumps, which cannot move to the constants
+                // of the program.
+                let mut constant =
+                    !crate::translate::expr::runs_subprogram(typed, resolver.catalog.typer())
+                        && !matches!(
+                            typed.as_ref(),
+                            ast::Typed::CaseTest { .. }
+                                | ast::Typed::CoerceToDomainValue { .. }
+                                | ast::Typed::CoerceToDomain { .. }
+                                | ast::Typed::Aggregate { .. }
+                                | ast::Typed::ExecParam { .. }
+                        )
+                        && crate::translate::expr::typed_node_volatility(
+                            typed,
+                            resolver.catalog.typer(),
+                        ) == crate::dialect::FunctionVolatility::Immutable;
                 typed.for_each_child(&mut |child| {
                     constant = constant && child.is_constant(resolver)
                 });

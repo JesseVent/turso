@@ -57,6 +57,23 @@ impl Dialect for DialectThatCannotParse {
         Err(asked_to_parse(&SqliteTriggerData::of(trigger).sql))
     }
 
+    fn compile_function_body(
+        &self,
+        _schema: &Schema,
+        function: ast::FunctionId,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        unreachable!("this dialect has no typer, so no call names function {function:?}")
+    }
+
+    fn function_settings(
+        &self,
+        _schema: &Schema,
+        function: ast::FunctionId,
+    ) -> crate::dialect::FunctionSettings {
+        unreachable!("this dialect has no typer, so no call names function {function:?}")
+    }
+
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
     }

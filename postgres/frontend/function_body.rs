@@ -21,6 +21,9 @@ pub(crate) fn sql_body(
     function: ast::FunctionId,
 ) -> Result<Option<SqlFunctionBody>> {
     if let Some(function) = catalog.sql_function(function.0) {
+        if function.definition.called_body().is_some() {
+            return Ok(None);
+        }
         // FIXME(pg-plpgsql): PostgreSQL refuses a call of a trigger function when the call runs,
         // so a call that does not run, as in `SELECT f() WHERE false`, gives no error. tursopg
         // puts the body of a function in place of each call when it prepares the statement,

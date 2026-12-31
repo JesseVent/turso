@@ -38,8 +38,10 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod builder;
+mod function_call;
 use builder::CompiledTriggerBody;
 pub use builder::{BodyError, BodyVariable, ErrorField, IfNull, TextPart, TriggerBodyBuilder};
+pub(super) use function_call::{emit_function_call, FunctionCall};
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
@@ -248,12 +250,18 @@ fn compile_body(
 ) -> Result<CompiledTriggerBody> {
     let settings = resolver.fork_shared.trigger_bodies.settings();
     let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
-    resolver.with_schema(key.database_id, |schema| {
-        resolver
-            .catalog
-            .dialect
-            .compile_trigger_body(schema, &key.trigger, &mut builder)
-    })?;
+    // A function that an expression of the body calls is one level deeper.
+    resolver
+        .fork_shared
+        .trigger_bodies
+        .with_program_depth(depth, || {
+            resolver.with_schema(key.database_id, |schema| {
+                resolver
+                    .catalog
+                    .dialect
+                    .compile_trigger_body(schema, &key.trigger, &mut builder)
+            })
+        })?;
     builder.build()
 }
 
@@ -292,6 +300,7 @@ struct TriggerBodiesState {
     /// The number of foreign key actions that the statement compiles now,
     /// one inside the other.
     fk_actions: usize,
+    functions: function_call::FunctionBodies,
 }
 
 /// What a trigger body takes from the program of the statement that fires

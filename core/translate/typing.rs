@@ -33,6 +33,21 @@ impl TyperHandle {
         }))
     }
 
+    /// Starts a typer for the body of a function that the statement of `self`
+    /// calls, which looks names up as `catalog` does. It has the clock of the
+    /// statement.
+    pub(super) fn start_for_function(
+        &self,
+        catalog: &crate::translate::catalog::CatalogContext<'_>,
+    ) -> Self {
+        let clock = self.typer().clock.clone();
+        let typer =
+            catalog
+                .typer()
+                .statement_typer(catalog.search_order(), catalog.usage_role(), &clock);
+        Self(Some(Rc::new(StatementTypingState::new(typer, clock))))
+    }
+
     /// Runs `f` while the typer reads the clock of `connection`, or no clock for None. Without
     /// a clock, the typer refuses a constant such as `'today'::date`.
     pub(super) fn with_clock<T>(

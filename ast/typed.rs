@@ -283,6 +283,9 @@ pub struct FunctionProperties {
     pub result: DialectType,
     /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
+    /// The body of the function is a list of statements, so the engine compiles the body into a
+    /// subprogram and runs it for each call. Example: a function in PL/pgSQL.
+    pub runs_as_subprogram: bool,
 }
 
 /// A sequence function that the engine runs itself, because sequence state is in engine storage.

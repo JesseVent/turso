@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
+use crate::translate::trigger_exec::{emit_function_call, FunctionCall};
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
 pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
@@ -98,6 +99,20 @@ pub(super) fn translate_typed_node(
                 target_register,
                 resolver,
             )?;
+        }
+        ast::Typed::Func {
+            function,
+            args,
+            input_collation,
+            ..
+        } if typer.function_info(*function).runs_as_subprogram => {
+            let start_reg = translate_arguments(program, referenced_tables, args.iter(), resolver)?;
+            let call = FunctionCall {
+                function: *function,
+                arguments: argument_types(args.iter(), referenced_tables, resolver)?,
+                input_collation: *input_collation,
+            };
+            emit_function_call(program, resolver, call, start_reg, target_register)?;
         }
         ast::Typed::Func {
             function,

@@ -3201,6 +3201,7 @@ mod typing {
                 result: DialectType::plain(function.map_or(TypeId(0), |function| function.result)),
                 // The test dialect has no function of a sequence.
                 sequence: None,
+                runs_as_subprogram: false,
             }
         }
 

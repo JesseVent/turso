@@ -1,16 +1,18 @@
-//! Trigger functions in PL/pgSQL.
+//! Functions in PL/pgSQL: trigger functions, and functions that a statement calls.
 //!
 //! The PL/pgSQL compiler of PostgreSQL in libpg_query gives the parse tree of
 //! a function, which the parser keeps in `FunctionBody::Plpgsql`. This module
 //! decides from the tree which bodies tursopg can run. It also writes the body
-//! of a trigger that executes a trigger function into the [`TriggerBodyBuilder`]
-//! of core, with the public methods of the builder.
+//! of a trigger that executes a trigger function, and the body of a function
+//! that a statement calls, into the [`TriggerBodyBuilder`] of core, with the
+//! public methods of the builder.
 //!
 //! tursopg runs a body of blocks, which can declare variables, of
 //! assignments to variables and to columns of NEW, such as
 //! `NEW.b := NEW.a * 10`, of IF, CASE and RAISE EXCEPTION statements, and of
 //! `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without an
-//! EXCEPTION section. CREATE FUNCTION refuses the other bodies with
+//! EXCEPTION section. A function that a statement calls has no NEW and OLD,
+//! and returns the value of an expression. CREATE FUNCTION refuses the other bodies with
 //! feature_not_supported.
 
 use serde_json::Value;
@@ -23,6 +25,7 @@ use turso_core::{LimboError, Result};
 use turso_pg_parser::errcodes::{
     ERRCODE_CASE_NOT_FOUND, ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION,
     ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
@@ -32,7 +35,7 @@ use turso_pg_parser::pg_query::protobuf::{
     PLpgSqlRaiseOptionType, PLpgSqlStmt, PLpgSqlStmtAssign, PLpgSqlStmtBlock, PLpgSqlStmtCase,
     PLpgSqlStmtIf, PLpgSqlStmtRaise, PLpgSqlStmtReturn, PLpgSqlVar,
 };
-use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
+use turso_pg_parser::translator::{is_system_column, FunctionVolatility, SqlFunctionParameter};
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 use expression::{Expression, VariableRead};
@@ -47,6 +50,15 @@ pub(crate) struct TriggerFunction {
     /// variable, whose value is the value of the TG_ variable when the body
     /// starts.
     assigned_trigger_variables: Vec<AssignedTriggerVariable>,
+}
+
+/// A function that a statement calls, in the form that tursopg runs.
+#[derive(Debug, Clone)]
+pub(crate) struct CalledFunction {
+    body: Vec<Statement>,
+    /// The number of the datum of each parameter (see [Variable::dno]).
+    parameters: Vec<i32>,
+    returns_void: bool,
 }
 
 /// A TG_ variable that the body of a trigger function assigns.
@@ -68,6 +80,9 @@ enum Statement {
     AssignVariable(VariableAssignment),
     /// A RETURN, which ends the function with a row.
     Return(ReturnedRow),
+    /// A RETURN of a function that a statement calls, which ends the function
+    /// with a value. None in a function that returns void.
+    ReturnValue(Option<Expression>),
     If(If),
     Case(Case),
     /// A RAISE EXCEPTION, which ends the function with an error.
@@ -84,7 +99,7 @@ impl Statement {
     fn ends(&self) -> bool {
         match self {
             Self::Assign(_) | Self::AssignVariable(_) => false,
-            Self::Return(_) | Self::Raise(_) | Self::CaseNotFound => true,
+            Self::Return(_) | Self::ReturnValue(_) | Self::Raise(_) | Self::CaseNotFound => true,
             Self::Block(block) => ends(&block.body),
             Self::If(stmt) => {
                 stmt.branches.iter().all(|(_, body)| ends(body)) && ends(&stmt.otherwise)
@@ -236,20 +251,34 @@ enum VariableType {
     OfColumn { table: Vec<String>, column: String },
 }
 
-/// What the statements of a trigger body read when tursopg writes them: the
-/// volatility of the function, the values of the TG_ variables, and the
-/// variables that the blocks around the statements declare.
+/// What the statements of a body read when tursopg writes them: the trigger,
+/// and the variables that the blocks around the statements declare.
 #[derive(Clone)]
 struct BodyScope<'a> {
-    volatility: FunctionVolatility,
-    values: &'a TriggerValues<'a>,
+    /// None for a function that a statement calls.
+    trigger: Option<TriggerScope<'a>>,
     /// The number of the datum of each variable (see [Variable::dno]), the
     /// variable of the body that holds its value, and the expression that
     /// reads it.
     variables: Vec<(i32, BodyVariable, ast::Expr)>,
 }
 
-impl BodyScope<'_> {
+/// What the body of a trigger reads: the volatility of its function, the
+/// values of the TG_ variables, and the table of the trigger.
+#[derive(Clone, Copy)]
+struct TriggerScope<'a> {
+    volatility: FunctionVolatility,
+    values: &'a TriggerValues<'a>,
+    table: &'a BTreeTable,
+}
+
+impl<'a> BodyScope<'a> {
+    /// The trigger of the body of a trigger function.
+    fn trigger(&self) -> TriggerScope<'a> {
+        self.trigger
+            .expect("only the body of a trigger function reads the trigger")
+    }
+
     /// The variable of the body and the expression that read the variable
     /// with the datum `dno`.
     fn variable(&self, dno: i32) -> (BodyVariable, &ast::Expr) {
@@ -312,8 +341,11 @@ pub(crate) fn write_trigger_body(
         "tursopg stores only triggers for each row in pg_trigger"
     );
     let mut scope = BodyScope {
-        volatility,
-        values,
+        trigger: Some(TriggerScope {
+            volatility,
+            values,
+            table: builder.table(),
+        }),
         variables: Vec::new(),
     };
     for variable in &function.assigned_trigger_variables {
@@ -329,15 +361,65 @@ pub(crate) fn write_trigger_body(
     // fails when a row gets there.
     if !ends(&function.body) {
         let message = "control reached end of trigger procedure without RETURN";
-        builder.append_error(BodyError {
-            code: ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
-            texts: vec![(
-                ErrorField::Message,
-                vec![TextPart::Fixed(message.to_string())],
-            )],
-        })?;
+        append_no_return_error(message, builder)?;
     }
     Ok(())
+}
+
+/// Appends to `builder` the error `message` of a body that gets to its end
+/// without RETURN.
+fn append_no_return_error(message: &str, builder: &mut TriggerBodyBuilder<'_>) -> Result<()> {
+    builder.append_error(BodyError {
+        code: ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT,
+        texts: vec![(
+            ErrorField::Message,
+            vec![TextPart::Fixed(message.to_string())],
+        )],
+    })
+}
+
+/// Writes into `builder` the body of `function`, which a statement calls.
+pub(crate) fn write_function_body(
+    function: &CalledFunction,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<()> {
+    let variables = function
+        .parameters
+        .iter()
+        .enumerate()
+        .map(|(position, dno)| {
+            let variable = builder.parameter(position);
+            (*dno, variable, builder.variable(variable))
+        })
+        .collect();
+    let scope = BodyScope {
+        trigger: None,
+        variables,
+    };
+    write_statements(&function.body, &scope, builder)?;
+    if ends(&function.body) {
+        return Ok(());
+    }
+    if function.returns_void {
+        return write_return_value(None, &scope, builder);
+    }
+    append_no_return_error("control reached end of function without RETURN", builder)
+}
+
+/// Writes a RETURN of `value` into `builder`, a body in `scope`. A function
+/// that returns void gives a value of the type void, which is not NULL.
+fn write_return_value(
+    value: Option<&Expression>,
+    scope: &BodyScope<'_>,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<()> {
+    let value = match value {
+        Some(value) => value.checked(scope)?,
+        None => turso_pg_parser::translator::PostgreSQLTranslator::new()
+            .translate_function_body("SELECT ''::pg_catalog.void")
+            .map_err(sql_parse_error)?,
+    };
+    builder.append_return_value(value)
 }
 
 /// Writes `statements`, a list of statements of a trigger body that read
@@ -352,20 +434,21 @@ fn write_statements(
             Statement::Assign(assignment) => write_assignment(assignment, scope, builder)?,
             Statement::AssignVariable(assignment) => {
                 let (variable, read) = scope.variable(assignment.dno);
-                let value = assignment.value.checked(scope, builder.table())?;
+                let value = assignment.value.checked(scope)?;
                 builder.append_variable_assignment(variable, value)?;
                 if assignment.not_null {
                     append_not_null_check(&assignment.name, read.clone(), builder)?;
                 }
             }
-            Statement::Return(row) => write_return(*row, scope.values.trigger, builder)?,
+            Statement::Return(row) => write_return(*row, scope.trigger().values.trigger, builder)?,
+            Statement::ReturnValue(value) => write_return_value(value.as_ref(), scope, builder)?,
             Statement::If(stmt) => {
                 // The conditions of all branches are checked first, because
                 // the builder computes them only after this check.
                 let conditions = stmt
                     .branches
                     .iter()
-                    .map(|(condition, _)| condition.checked(scope, builder.table()))
+                    .map(|(condition, _)| condition.checked(scope))
                     .collect::<Result<Vec<_>>>()?;
                 builder.append_if(
                     conditions
@@ -416,7 +499,7 @@ fn write_block(
     let mut scope = scope.clone();
     for variable in &block.variables {
         let default = match &variable.default {
-            Some(default) => Some(default.checked(&scope, builder.table())?),
+            Some(default) => Some(default.checked(&scope)?),
             None => None,
         };
         let ty = match &variable.ty {
@@ -504,8 +587,7 @@ fn write_case(
     scope: &BodyScope<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    let table = builder.table();
-    let checked = |expression: &Expression| expression.checked(scope, table);
+    let checked = |expression: &Expression| expression.checked(scope);
     // The builder computes the conditions only after these checks, so the
     // expressions of all WHEN parts are checked first.
     let selector = checked(&case.selector)?;
@@ -600,11 +682,11 @@ fn write_assignment(
     scope: &BodyScope<'_>,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    let trigger = scope.values.trigger;
-    let table = builder.table();
+    let TriggerScope { values, table, .. } = scope.trigger();
+    let trigger = values.trigger;
     // PostgreSQL reads the target before the value.
     let column = field_of(table, Row::New, &assignment.column)?;
-    let value = assignment.value.checked(scope, table)?;
+    let value = assignment.value.checked(scope)?;
     // In PostgreSQL, NEW is a NULL row in a DELETE trigger, and an
     // assignment to a field makes it a row that is not NULL. The body of a
     // DELETE trigger in core has no NEW row.
@@ -641,11 +723,11 @@ fn write_raise(
             text.push(match part {
                 RaisePart::Text(fixed) => TextPart::Fixed(fixed.clone()),
                 RaisePart::Parameter(parameter) => {
-                    let value = parameter.checked(scope, builder.table())?;
+                    let value = parameter.checked(scope)?;
                     TextPart::Value(value, IfNull::Text("<NULL>"))
                 }
                 RaisePart::Option(option) => {
-                    let value = option.checked(scope, builder.table())?;
+                    let value = option.checked(scope)?;
                     let fail = IfNull::Fail {
                         code: ERRCODE_NULL_VALUE_NOT_ALLOWED,
                         message: "RAISE statement option cannot be null",
@@ -721,12 +803,48 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL function without a body".into()))?;
     let scope = Scope {
         function,
+        called: None,
         blocks: Vec::new(),
     };
     let body = compile_block(&scope, block)?;
     Ok(TriggerFunction {
         body: vec![Statement::Block(body)],
         assigned_trigger_variables: assigned_trigger_variables(function, block)?,
+    })
+}
+
+/// Compiles the function `name` that a statement calls, whose tree of the
+/// PL/pgSQL compiler is `function`. Refuses a function whose body tursopg
+/// cannot run.
+pub(crate) fn compile_called_function(
+    name: &str,
+    function: &PLpgSqlFunction,
+    parameters: &[SqlFunctionParameter],
+    returns_void: bool,
+) -> Result<CalledFunction> {
+    let block = function
+        .action
+        .as_ref()
+        .ok_or_else(|| LimboError::InternalError("a PL/pgSQL function without a body".into()))?;
+    assert_eq!(
+        function.fn_argvarnos.len(),
+        parameters.len(),
+        "the PL/pgSQL compiler makes a variable for each parameter"
+    );
+    let scope = Scope {
+        function,
+        called: Some(CalledScope {
+            name,
+            parameters,
+            returns_void,
+        }),
+        blocks: Vec::new(),
+    };
+    let body = compile_block(&scope, block)?;
+    Ok(CalledFunction {
+        body: vec![Statement::Block(body)],
+        parameters: function.fn_argvarnos.clone(),
+        returns_void,
     })
 }
 
@@ -789,13 +907,37 @@ fn assigned_trigger_variables(
 #[derive(Clone)]
 struct Scope<'a> {
     function: &'a PLpgSqlFunction,
+    /// None for a trigger function.
+    called: Option<CalledScope<'a>>,
     /// The blocks around the place, from the outermost: the label of each
     /// block, and the numbers of the datums of the variables that it
     /// declares before the place.
     blocks: Vec<(&'a str, Vec<i32>)>,
 }
 
+/// What a function that a statement calls has around its outermost block.
+/// PL/pgSQL finds the parameters there, also with the name of the function as
+/// the label.
+#[derive(Clone, Copy)]
+struct CalledScope<'a> {
+    name: &'a str,
+    parameters: &'a [SqlFunctionParameter],
+    returns_void: bool,
+}
+
 impl<'a> Scope<'a> {
+    /// The datum of the parameter that `find` accepts, given its position from
+    /// 0 and its name.
+    fn parameter(&self, find: impl Fn(usize, Option<&str>) -> bool) -> Option<VariableRead> {
+        let called = self.called.as_ref()?;
+        let position = called
+            .parameters
+            .iter()
+            .enumerate()
+            .position(|(position, parameter)| find(position, parameter.name.as_deref()))?;
+        Some(VariableRead::Declared(self.function.fn_argvarnos[position]))
+    }
+
     /// The variable with the datum `dno`, None for a datum of another kind.
     fn variable(&self, dno: i32) -> Option<&'a PLpgSqlVar> {
         let datum = usize::try_from(dno)
@@ -804,6 +946,20 @@ impl<'a> Scope<'a> {
         match datum.node.as_ref()? {
             Datum::Var(variable) => Some(variable),
             _ => None,
+        }
+    }
+
+    /// The name of the variable with the datum `dno`. The PL/pgSQL compiler
+    /// makes a record for a parameter of a type that is not built in.
+    fn datum_name(&self, dno: i32) -> &'a str {
+        let datum = usize::try_from(dno)
+            .ok()
+            .and_then(|dno| self.function.datums.get(dno))
+            .and_then(|datum| datum.node.as_ref());
+        match datum {
+            Some(Datum::Var(variable)) => &variable.refname,
+            Some(Datum::Rec(record)) => &record.refname,
+            _ => unreachable!("a variable has a name"),
         }
     }
 
@@ -816,6 +972,14 @@ impl<'a> Scope<'a> {
             [name] => {
                 if let Some(dno) = self.declared(self.blocks.iter().rev(), name) {
                     return Some(VariableRead::Declared(dno));
+                }
+                // `$n` cannot be the name of a column, only of a parameter.
+                if let Some(number) = name.strip_prefix('$') {
+                    let number: usize = number.parse().ok()?;
+                    return self.parameter(|position, _| position + 1 == number);
+                }
+                if self.called.is_some() {
+                    return self.parameter(|_, parameter| parameter == Some(name));
                 }
                 self.function
                     .datums
@@ -832,7 +996,13 @@ impl<'a> Scope<'a> {
             }
             [label, name] => {
                 let labeled = self.blocks.iter().rev().filter(|(block, _)| block == label);
-                self.declared(labeled, name).map(VariableRead::Declared)
+                self.declared(labeled, name)
+                    .map(VariableRead::Declared)
+                    .or_else(|| {
+                        let called = self.called.as_ref()?;
+                        (called.name == label)
+                            .then(|| self.parameter(|_, parameter| parameter == Some(name)))?
+                    })
             }
             _ => None,
         }
@@ -890,7 +1060,7 @@ fn compile_variable(scope: &Scope<'_>, dno: i32) -> Result<Variable> {
     };
     // `new.a` and RETURN NEW still read the row NEW when a variable is named
     // new, and only `new` alone reads the variable.
-    if is_row_qualifier(&variable.refname) {
+    if scope.called.is_none() && is_row_qualifier(&variable.refname) {
         return Err(not_supported(&format!(
             "a variable named {}",
             variable.refname
@@ -983,6 +1153,9 @@ fn compile_statement(scope: &Scope<'_>, statement: &PLpgSqlStmt) -> Result<State
         .as_ref()
         .ok_or_else(|| LimboError::InternalError("a PL/pgSQL statement without a kind".into()))?;
     Ok(match statement {
+        StatementNode::StmtReturn(stmt) if scope.called.is_some() => {
+            Statement::ReturnValue(compile_return_value(scope, stmt)?)
+        }
         StatementNode::StmtReturn(stmt) => {
             let row = row_of_return(scope.function, stmt)?
                 .ok_or_else(|| not_supported("a RETURN of a value other than NEW, OLD or NULL"))?;
@@ -995,6 +1168,35 @@ fn compile_statement(scope: &Scope<'_>, statement: &PLpgSqlStmt) -> Result<State
         StatementNode::StmtRaise(stmt) => Statement::Raise(compile_raise(scope, stmt)?),
         other => return Err(not_supported(statement_name(other))),
     })
+}
+
+/// Compiles the value of the RETURN `stmt` of a function that a statement
+/// calls, in `scope`. None in a function that returns void.
+fn compile_return_value(scope: &Scope<'_>, stmt: &PLpgSqlStmtReturn) -> Result<Option<Expression>> {
+    if scope.called.is_some_and(|called| called.returns_void) {
+        return Ok(None);
+    }
+    if let Some(expr) = &stmt.expr {
+        return compile_value(scope, expr, "a RETURN").map(Some);
+    }
+    // The compiler gives only the number of the variable for `RETURN x`.
+    let name = "a variable".to_string();
+    let is_read = scope.function.fn_argvarnos.contains(&stmt.retvarno)
+        || scope
+            .blocks
+            .iter()
+            .any(|(_, variables)| variables.contains(&stmt.retvarno));
+    if !is_read {
+        return Err(not_supported(
+            "a RETURN of a variable that no block declares in a PL/pgSQL function",
+        ));
+    }
+    Ok(Some(Expression::new(
+        ast::Expr::Id(ast::Name::exact(name.clone())),
+        Vec::new(),
+        false,
+        vec![(vec![name], VariableRead::Declared(stmt.retvarno))],
+    )))
 }
 
 /// Compiles the assignment `stmt` in `scope`. Refuses an assignment that sets
@@ -1028,6 +1230,20 @@ fn compile_assignment(scope: &Scope<'_>, stmt: &PLpgSqlStmtAssign) -> Result<Sta
         .blocks
         .iter()
         .any(|(_, variables)| variables.contains(&stmt.varno));
+    let is_parameter = scope.function.fn_argvarnos.contains(&stmt.varno);
+    if is_parameter && assignment.indirection.is_empty() {
+        return Ok(Statement::AssignVariable(VariableAssignment {
+            dno: stmt.varno,
+            name: scope.datum_name(stmt.varno).to_string(),
+            value: value(assignment)?,
+            not_null: false,
+        }));
+    }
+    if scope.called.is_some() && !declared {
+        return Err(not_supported(
+            "an assignment to a field, to an element of an array or to a variable that no block declares",
+        ));
+    }
     let is_trigger_variable = matches!(
         target,
         Some(Datum::Var(variable)) if variable.promise() != PLpgSqlPromiseType::PlpgsqlPromiseNone
@@ -1398,6 +1614,9 @@ fn compile_expression(scope: &Scope<'_>, tree: &Tree, expr: ast::Expr) -> Result
     let mut variable_in_query = false;
     for_each_field(&tree, &mut |name, field| match name {
         "ColumnRef" => references.push((field["location"].as_i64(), column_names(field))),
+        "ParamRef" if scope.called.is_some() => {
+            references.push((field["location"].as_i64(), parameter_name(field)));
+        }
         "ParamRef" => has_parameter = true,
         "SubLink" => has_subquery = true,
         // A table, a query or a function in FROM has the alias, else a table
@@ -1407,13 +1626,18 @@ fn compile_expression(scope: &Scope<'_>, tree: &Tree, expr: ast::Expr) -> Result
         "SelectStmt" => {
             sorts_by_output_name |= sorts_by_name_of_row_field(field);
             for_each_field(field, &mut |name, field| {
-                variable_in_query |=
-                    name == "ColumnRef" && scope.read(&column_names(field)).is_some();
+                variable_in_query |= match name {
+                    "ColumnRef" => scope.read(&column_names(field)).is_some(),
+                    "ParamRef" => scope.called.is_some(),
+                    _ => false,
+                };
             });
         }
         _ => {}
     });
-    if names_a_row {
+    // Only a trigger function has the rows NEW and OLD.
+    let is_trigger = scope.called.is_none();
+    if names_a_row && is_trigger {
         return Err(not_supported(
             "a query that names a table or an alias new or old",
         ));
@@ -1448,8 +1672,15 @@ fn compile_expression(scope: &Scope<'_>, tree: &Tree, expr: ast::Expr) -> Result
             continue;
         }
         let row = match names.first().map(String::as_str) {
-            Some("new") => Some(Row::New),
-            Some("old") => Some(Row::Old),
+            Some("new") if is_trigger => Some(Row::New),
+            Some("old") if is_trigger => Some(Row::Old),
+            Some(name) if name.starts_with('$') => {
+                return Err(sqlstate_error(
+                    ERRCODE_UNDEFINED_PARAMETER,
+                    format!("there is no parameter {name}"),
+                    None,
+                ))
+            }
             _ => None,
         };
         match (row, names.as_slice()) {
@@ -1477,7 +1708,9 @@ fn compile_expression(scope: &Scope<'_>, tree: &Tree, expr: ast::Expr) -> Result
             // TriggerBodyBuilder::row_references). PostgreSQL reads only new
             // and old as these rows, so `"Old".a` reads a table "Old". A rule
             // of the dialect for these names replaces this refusal.
-            (None, [qualifier, _] | [_, qualifier, _]) if is_row_qualifier(qualifier) => {
+            (None, [qualifier, _] | [_, qualifier, _])
+                if is_trigger && is_row_qualifier(qualifier) =>
+            {
                 return Err(not_supported(&format!(
                     "the qualifier \"{qualifier}\", which differs from new or old only in case,"
                 )))
@@ -1569,6 +1802,12 @@ fn column_names(column_ref: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The name of the parameter reference `param_ref`, a `ParamRef` node as JSON,
+/// as PL/pgSQL names the parameter, such as `$1`.
+fn parameter_name(param_ref: &Value) -> Vec<String> {
+    vec![format!("${}", param_ref["number"])]
+}
+
 /// Whether core reads `name`, a name as JSON, as the name of the row NEW or
 /// OLD (see [is_row_qualifier]).
 fn is_row_name(name: &Value) -> bool {
@@ -1651,12 +1890,11 @@ fn statement_name(statement: &StatementNode) -> &'static str {
 /// body only an expression that [Expression::checked] checked.
 mod expression {
     use turso_core::ast::{self, TriggerEvent};
-    use turso_core::schema::BTreeTable;
     use turso_core::{Result, WalkControl};
     use turso_pg_parser::pg_query::protobuf::PLpgSqlPromiseType;
     use turso_pg_parser::translator::FunctionVolatility;
 
-    use super::{field_of, no_field, BodyScope, Row, RowField, TriggerValues};
+    use super::{field_of, no_field, BodyScope, Row, RowField, TriggerScope, TriggerValues};
     use crate::error::{not_supported, sql_parse_error};
     use crate::functions::quote::quote_literal_cstr;
 
@@ -1711,11 +1949,51 @@ mod expression {
         /// OLD does not have when the expression runs. tursopg finds it when
         /// it prepares the statement, so that statement fails also when no
         /// row fires the trigger.
-        pub(super) fn checked(
-            &self,
-            scope: &BodyScope<'_>,
-            table: &BTreeTable,
-        ) -> Result<ast::Expr> {
+        pub(super) fn checked(&self, scope: &BodyScope<'_>) -> Result<ast::Expr> {
+            if let Some(trigger) = scope.trigger {
+                self.check_in_trigger(trigger)?;
+            }
+            if self.variables.is_empty() {
+                return Ok(self.expr.clone());
+            }
+            // The compiler refuses a variable in a query, so the walk does not
+            // need to enter queries.
+            let mut value = self.expr.clone();
+            turso_core::walk_expr_mut(&mut value, &mut |expr: &mut ast::Expr| {
+                let read = match &*expr {
+                    ast::Expr::Id(name) => self.read(&[name.as_str()]),
+                    ast::Expr::Qualified(label, name) => {
+                        self.read(&[label.as_str(), name.as_str()])
+                    }
+                    ast::Expr::Parameter(parameter) => {
+                        self.read(&[&format!("${}", parameter.index)])
+                    }
+                    _ => None,
+                };
+                let Some(read) = read else {
+                    return Ok(WalkControl::Continue);
+                };
+                *expr = match read {
+                    VariableRead::Declared(dno) => scope.variable(dno).1.clone(),
+                    VariableRead::Trigger(dno, promise) => {
+                        match scope
+                            .variables
+                            .iter()
+                            .find(|(variable, ..)| *variable == dno)
+                        {
+                            Some((_, _, read)) => read.clone(),
+                            None => trigger_variable_value(promise, scope.trigger().values)?,
+                        }
+                    }
+                };
+                Ok(WalkControl::SkipChildren)
+            })?;
+            Ok(value)
+        }
+
+        /// The checks of [Self::checked] in the body of the trigger of `scope`.
+        fn check_in_trigger(&self, scope: TriggerScope<'_>) -> Result<()> {
+            let table = scope.table;
             let trigger = scope.values.trigger;
             let reads = self
                 .reads
@@ -1777,39 +2055,7 @@ mod expression {
                     trigger.name
                 )));
             }
-            if self.variables.is_empty() {
-                return Ok(self.expr.clone());
-            }
-            // The compiler refuses a variable in a query, so the walk does not
-            // need to enter queries.
-            let mut value = self.expr.clone();
-            turso_core::walk_expr_mut(&mut value, &mut |expr: &mut ast::Expr| {
-                let read = match &*expr {
-                    ast::Expr::Id(name) => self.read(&[name.as_str()]),
-                    ast::Expr::Qualified(label, name) => {
-                        self.read(&[label.as_str(), name.as_str()])
-                    }
-                    _ => None,
-                };
-                let Some(read) = read else {
-                    return Ok(WalkControl::Continue);
-                };
-                *expr = match read {
-                    VariableRead::Declared(dno) => scope.variable(dno).1.clone(),
-                    VariableRead::Trigger(dno, promise) => {
-                        match scope
-                            .variables
-                            .iter()
-                            .find(|(variable, ..)| *variable == dno)
-                        {
-                            Some((_, _, read)) => read.clone(),
-                            None => trigger_variable_value(promise, scope.values)?,
-                        }
-                    }
-                };
-                Ok(WalkControl::SkipChildren)
-            })?;
-            Ok(value)
+            Ok(())
         }
 
         /// What the expression reads with the names `names`, when they name

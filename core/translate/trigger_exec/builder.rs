@@ -8,6 +8,10 @@
 //! starts and ends the body, and keeps everything around it: the selection of
 //! the triggers that fire, their order, the WHEN condition and the call.
 //!
+//! A function whose body is a list of statements has such a body too. Its
+//! subprogram reads the arguments of the call as parameters, and writes the
+//! value that it returns into one more parameter.
+//!
 //! Each operation of [TriggerBodyBuilder] adds code to the body. Its name and
 //! its comment say what the code does, not which statement of a trigger
 //! language uses it. An operation comes only with the change that needs it.
@@ -23,7 +27,7 @@ use compact_str::CompactString;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
-use crate::dialect::{AssignKind, AssignTarget};
+use crate::dialect::{AssignKind, AssignTarget, FunctionSettings};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeTable, Column, Trigger};
@@ -42,7 +46,9 @@ use crate::vdbe::insn::{to_u32, DialectHalt, HaltAction, HaltRegisters, Insn};
 use crate::vdbe::CursorID;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
-use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
+use super::{
+    assigned_column, resolve_row_reference, BodyKey, BodySettings, FunctionCall, TriggerRow,
+};
 
 /// Writes the body of one trigger into a subprogram. The dialect of the
 /// trigger writes its commands with it (see
@@ -57,9 +63,7 @@ pub struct TriggerBodyBuilder<'a> {
     /// in the database of the trigger.
     resolver: Resolver<'a>,
     connection: &'a Arc<Connection>,
-    trigger: &'a Trigger,
-    /// The table of the trigger.
-    table: &'a Arc<BTreeTable>,
+    owner: BodyOwner<'a>,
     inputs: BodyInputs,
     /// The columns of NEW that the body assigns.
     assigned_new_columns: ColumnMask,
@@ -158,8 +162,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             program: body_program,
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
             connection: &settings.connection,
-            trigger,
-            table,
+            owner: BodyOwner::Trigger { trigger, table },
             inputs: BodyInputs::new(
                 table,
                 TriggerRow::New.exists_for(&trigger.event),
@@ -173,6 +176,129 @@ impl<'a> TriggerBodyBuilder<'a> {
             ended: false,
             variables: Vec::new(),
         }))
+    }
+
+    /// Starts the body of the function `call`, which a statement calls, with
+    /// the `settings` of the program of the statement. `result` is the type
+    /// that the function returns, and `depth` the nesting level of the body.
+    ///
+    /// The body reads argument n as parameter n, and gives its value back in
+    /// the parameter after the last argument. The first variables of the body
+    /// are the parameters of the function (see [Self::parameter]).
+    #[inline(never)]
+    pub(super) fn new_for_function(
+        resolver: &Resolver<'a>,
+        settings: &'a BodySettings,
+        call: &FunctionCall,
+        result: ast::DialectType,
+        function_settings: FunctionSettings,
+        depth: usize,
+    ) -> Result<Box<Self>> {
+        let mut program = new_program_builder(
+            &settings.connection,
+            StatementAllocationSite::TriggerProgramBuilder,
+            || {
+                ProgramBuilder::new_for_subprogram(
+                    QueryMode::Normal,
+                    settings.ident_rules,
+                    settings.capture_data_changes_info.clone(),
+                    ProgramBuilderOpts::new(1, 32, 2),
+                    settings.mvcc_enabled,
+                    depth,
+                )
+            },
+        )?;
+        program.prologue();
+        let body_resolver = resolver.fork_for_function(&function_settings, &settings.connection);
+        if function_settings != FunctionSettings::default() {
+            program.function_settings = Some(Box::new(function_settings));
+        }
+        let parameter =
+            |position: usize| NonZero::new(position + 1).expect("a parameter number starts at 1");
+        let mut builder = Box::new(Self {
+            program,
+            resolver: body_resolver,
+            connection: &settings.connection,
+            owner: BodyOwner::Function {
+                result: ast::ValueType {
+                    ty: result,
+                    collation: ast::CollationId::NONE,
+                },
+                output: parameter(call.arguments.len()),
+            },
+            inputs: BodyInputs {
+                new: None,
+                old: None,
+                reads: Vec::new(),
+            },
+            assigned_new_columns: ColumnMask::default(),
+            conflict_override: None,
+            database: None,
+            may_abort: false,
+            first_open_cursor: 0,
+            ended: false,
+            variables: Vec::new(),
+        });
+        for (position, argument) in call.arguments.iter().enumerate() {
+            // A parameter that has a collation has the collation of the call.
+            let ty = ast::ValueType {
+                ty: ast::DialectType::plain(argument.ty.id),
+                collation: if argument.collation == ast::CollationId::NONE {
+                    ast::CollationId::NONE
+                } else {
+                    call.input_collation
+                },
+            };
+            let BodyVariable(variable) = builder.declare_variable("", ty);
+            let dest = builder.variables[variable].register;
+            builder.program.emit_insn(Insn::Param {
+                index: parameter(position),
+                dest,
+            });
+        }
+        Ok(builder)
+    }
+
+    /// The variable that holds the parameter at `position`, from 0, of the
+    /// function of the body. It holds the argument when the body starts.
+    pub fn parameter(&self, position: usize) -> BodyVariable {
+        assert!(
+            matches!(&self.owner, BodyOwner::Function { output, .. } if position + 1 < output.get()),
+            "only the body of a function has parameters"
+        );
+        BodyVariable(position)
+    }
+
+    /// Appends the end of the body of a function that gives `value` to the
+    /// statement that calls the function. The value is converted to the
+    /// return type as [AssignKind::Variable] says. Fails if the value has a
+    /// set-returning call.
+    #[turso_macros::funnel(id = "new-row-write")]
+    pub fn append_return_value(&mut self, value: ast::Expr) -> Result<()> {
+        self.assert_reachable();
+        let BodyOwner::Function { result, output } = self.owner else {
+            unreachable!("the body of a trigger returns no value")
+        };
+        self.program.set_may_abort(false);
+        let resolver = &self.resolver;
+        let target = AssignTarget {
+            column: "return value",
+            ty: result,
+            kind: AssignKind::Variable,
+        };
+        let src = emit_typed_value(
+            &mut self.program,
+            resolver,
+            self.connection,
+            scalar_select(value, ast::Name::exact_str("value")),
+            "a value that a function returns",
+            |plan| resolver.typing.assign_query_value(plan, &target),
+        )?;
+        self.program
+            .emit_insn(Insn::SetParam { index: output, src });
+        self.may_abort |= self.program.may_abort();
+        self.append_return();
+        Ok(())
     }
 
     /// Appends `statement`, compiled as core compiles it at the top level.
@@ -530,15 +656,18 @@ impl<'a> TriggerBodyBuilder<'a> {
         mut value: ast::Expr,
     ) -> Result<()> {
         self.assert_reachable();
-        let is_before = self.trigger.time == TriggerTime::Before;
-        let has_new = TriggerRow::New.exists_for(&self.trigger.event);
+        let BodyOwner::Trigger { trigger, table } = self.owner else {
+            unreachable!("the body of a function has no NEW row")
+        };
+        let is_before = trigger.time == TriggerTime::Before;
+        let has_new = TriggerRow::New.exists_for(&trigger.event);
         if !is_before || !has_new {
             bail_parse_error!(
                 "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
                 column.as_str()
             );
         }
-        let (index, table_column) = assigned_column(self.table, column)?;
+        let (index, table_column) = assigned_column(table, column)?;
         if table_column.is_rowid_alias() {
             bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
         }
@@ -567,12 +696,8 @@ impl<'a> TriggerBodyBuilder<'a> {
                     |plan| resolver.typing.assign_query_value(plan, &target),
                 )?
             }
-            None => emit_converted_value(
-                &mut self.program,
-                resolver,
-                self.table,
-                index,
-                |program, reg| {
+            None => {
+                emit_converted_value(&mut self.program, resolver, table, index, |program, reg| {
                     translate_select(
                         select,
                         resolver,
@@ -582,8 +707,8 @@ impl<'a> TriggerBodyBuilder<'a> {
                         &BindScope::default(),
                     )
                     .map(|_| ())
-                },
-            )?,
+                })?
+            }
         };
         // A read of NEW is a parameter, and the compiler takes a parameter as
         // a constant. A later read sees the new value only because this
@@ -695,8 +820,7 @@ impl<'a> TriggerBodyBuilder<'a> {
     fn assert_reachable(&self) {
         assert!(
             !self.ended,
-            "an operation of trigger \"{}\" after the end of the code of its body",
-            self.trigger.name
+            "an operation of a body after the end of its code"
         );
     }
 
@@ -718,13 +842,19 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// (plpgsql_pre_column_ref and plpgsql_post_column_ref in pl_comp.c). A
     /// method of the binder that each dialect implements will decide this.
     fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
-        let (inputs, table) = (&mut self.inputs, self.table);
-        move |expr| inputs.rewrite_row_reference(expr, table)
+        let (inputs, owner) = (&mut self.inputs, self.owner);
+        move |expr| match owner {
+            BodyOwner::Trigger { table, .. } => inputs.rewrite_row_reference(expr, table),
+            BodyOwner::Function { .. } => Ok(()),
+        }
     }
 
-    /// The table of the trigger.
+    /// The table of the trigger. The body of a function has none.
     pub fn table(&self) -> &'a BTreeTable {
-        self.table
+        let BodyOwner::Trigger { table, .. } = self.owner else {
+            unreachable!("the body of a function has no table")
+        };
+        table
     }
 
     /// The conflict resolution that the statements of the body take in place
@@ -737,6 +867,19 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// main or the temp database.
     pub fn trigger_database(&self) -> Option<&ast::Name> {
         self.database.as_ref()
+    }
+
+    /// The privileges that the statements of the body recorded in a list of
+    /// their own. The body of a function has one when it runs as a role that
+    /// needs privileges, and the statement that calls it needs none.
+    pub(super) fn take_own_permissions(
+        &self,
+        callers: &Resolver,
+    ) -> Vec<crate::security::permission::RelationPermissions> {
+        if callers.role_is_not_superuser {
+            return Vec::new();
+        }
+        self.resolver.required_permissions.take()
     }
 
     /// Ends the body. This function is not inlined, so that its values are not
@@ -762,6 +905,22 @@ impl<'a> TriggerBodyBuilder<'a> {
             assigned_new_columns,
         })
     }
+}
+
+/// What a body belongs to.
+#[derive(Clone, Copy)]
+enum BodyOwner<'a> {
+    /// A trigger, and its table.
+    Trigger {
+        trigger: &'a Trigger,
+        table: &'a Arc<BTreeTable>,
+    },
+    /// A function that a statement calls, with the type that it returns. The
+    /// body gives its value back in the parameter `output`.
+    Function {
+        result: ast::ValueType,
+        output: NonZero<usize>,
+    },
 }
 
 /// An error that a trigger body raises (see [TriggerBodyBuilder::append_error]).
@@ -913,6 +1072,10 @@ pub(super) struct CompiledTriggerBody {
 impl CompiledTriggerBody {
     pub(super) fn subprogram(&self) -> &BuiltSubprogram {
         &self.subprogram
+    }
+
+    pub(super) fn into_subprogram(self) -> BuiltSubprogram {
+        self.subprogram
     }
 
     pub(super) fn reads(&self) -> &RowReads {

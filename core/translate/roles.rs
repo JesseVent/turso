@@ -630,7 +630,7 @@ fn require(
         namespace.id,
         name,
         object,
-        view_owner(resolver),
+        view_owner(resolver).or(resolver.run_as),
         privilege,
         is_target,
     ))

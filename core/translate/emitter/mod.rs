@@ -188,6 +188,13 @@ pub struct Resolver<'a> {
     /// engine makes it for the statements it runs on its own behalf and
     /// inside [`Resolver::as_superuser`].
     pub(super) row_security_role: RoleId,
+    /// The role that the body of a function runs as, when the resolver
+    /// compiles such a body and the role is not the role of the statement. The
+    /// privileges that the body needs are those of this role.
+    pub(super) run_as: Option<RoleId>,
+    /// The search path of the function whose body the resolver compiles, or
+    /// of the function that calls it. None for the search path of the session.
+    pub(super) function_search_path: Option<Rc<[String]>>,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     origin: StatementOrigin,
@@ -443,6 +450,8 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: false,
             required_permissions: RequiredPermissions::default(),
             row_security_role,
+            run_as: None,
+            function_search_path: None,
             origin,
             typing,
         }
@@ -535,6 +544,8 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
+            run_as: self.run_as,
+            function_search_path: self.function_search_path.clone(),
             origin: self.origin,
             typing: self.typing.clone(),
         }
@@ -558,6 +569,8 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
+            run_as: self.run_as,
+            function_search_path: self.function_search_path.clone(),
             origin: self.origin,
             typing: self.typing.clone(),
         }
@@ -682,6 +695,40 @@ impl<'a> Resolver<'a> {
             kind: "trigger",
             object_name: trigger_name,
         });
+        fork
+    }
+
+    /// A fork that compiles the body of a function that has `settings`, which
+    /// a statement calls on `connection`.
+    pub(super) fn fork_for_function(
+        &self,
+        settings: &crate::dialect::FunctionSettings,
+        connection: &crate::Connection,
+    ) -> Resolver<'a> {
+        let mut fork = self.fork();
+        if *settings == crate::dialect::FunctionSettings::default() {
+            return fork;
+        }
+        if let Some(role) = settings.run_as {
+            fork.row_security_role = role;
+            fork.run_as = Some(role);
+            fork.role_is_not_superuser =
+                !self.catalog.dialect.role_is_superuser(self.schema(), role);
+            if fork.role_is_not_superuser {
+                fork.required_permissions.start_recording();
+            }
+        }
+        if let Some(path) = &settings.search_path {
+            fork.function_search_path = Some(path.namespaces.as_slice().into());
+        }
+        let search_path = match &fork.function_search_path {
+            Some(path) => Some(path.to_vec()),
+            None => connection.search_path(),
+        };
+        let usage_role = fork.role_is_not_superuser.then_some(fork.row_security_role);
+        fork.catalog
+            .look_up_as_function(search_path.as_deref(), usage_role);
+        fork.typing = self.typing.start_for_function(&fork.catalog);
         fork
     }
 

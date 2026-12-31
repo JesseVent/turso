@@ -575,6 +575,41 @@ pub trait Dialect: Send + Sync + 'static {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
+
+    /// Writes the body of `function` with `builder`: the subprogram that runs
+    /// each time a statement calls the function. Core calls this when it
+    /// compiles a call of a function whose
+    /// [FunctionProperties::runs_as_subprogram] is set. `schema` is the
+    /// schema of the main database.
+    fn compile_function_body(
+        &self,
+        schema: &Schema,
+        function: ast::FunctionId,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
+
+    /// What a call of `function` changes in the session while its body runs.
+    /// Core asks this for the same functions as [Self::compile_function_body].
+    fn function_settings(&self, schema: &Schema, function: ast::FunctionId) -> FunctionSettings;
+}
+
+/// What a call of a function changes in the session while the body of the
+/// function runs. See [Dialect::function_settings].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionSettings {
+    /// The role that the body runs as, in place of the role of the caller.
+    /// Example: the owner of a function of PostgreSQL with SECURITY DEFINER.
+    pub run_as: Option<crate::security::roles::RoleId>,
+    pub search_path: Option<FunctionSearchPath>,
+}
+
+/// The search path of a function that has its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSearchPath {
+    /// The names of the namespaces, in the order of the lookups.
+    pub namespaces: Vec<String>,
+    /// The path as the dialect shows it.
+    pub text: String,
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result

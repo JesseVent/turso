@@ -699,6 +699,9 @@ pub struct Connection {
     /// The namespace names that a name without a namespace is looked up
     /// through, in order. None means main, then the other databases by id.
     search_path: RwLock<Option<Vec<String>>>,
+    /// The search path of the function whose body runs, as the dialect shows
+    /// it, when the function has its own (see [Connection::in_function]).
+    function_search_path: RwLock<Option<String>>,
     /// Set before the first temp or attached database is installed and
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
@@ -1012,6 +1015,7 @@ impl Connection {
             attached_databases: RwLock::new(DatabaseCatalog::new()),
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
+            function_search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
             query_only: CompiledFlag::new(false),
             tx_read_only: CompiledFlag::new(false),
@@ -3886,6 +3890,56 @@ impl Connection {
     pub fn set_search_path(&self, search_path: Option<Vec<String>>) {
         *self.search_path.write() = search_path;
         self.bump_prepare_context_generation();
+    }
+
+    /// The search path of the function whose body runs, as the dialect shows
+    /// it. None outside a function that has its own search path.
+    pub fn function_search_path(&self) -> Option<String> {
+        self.function_search_path.read().clone()
+    }
+
+    /// Runs `f`, one step of the body of a function, with the role and the
+    /// search path of `settings`, and then restores those of the session. A
+    /// body can stop between two steps, for example to wait for IO, and its
+    /// statement can be dropped there. So the session has the role of the
+    /// function only while a step runs, also when `f` panics.
+    ///
+    /// The change is not a change of the session that a prepared statement
+    /// must see: core compiled the body for this role and this search path.
+    pub(crate) fn in_function<T>(
+        &self,
+        settings: &crate::dialect::FunctionSettings,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore<'a> {
+            connection: &'a Connection,
+            role: RoleId,
+            /// The search path of the session, and the one of the function
+            /// that calls this function.
+            search_path: Option<(Option<Vec<String>>, Option<String>)>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                *self.connection.current_role.write() = self.role;
+                if let Some((search_path, text)) = self.search_path.take() {
+                    *self.connection.search_path.write() = search_path;
+                    *self.connection.function_search_path.write() = text;
+                }
+            }
+        }
+        let role = self.current_role();
+        let _restore = Restore {
+            connection: self,
+            role,
+            search_path: settings.search_path.as_ref().map(|path| {
+                (
+                    self.search_path.write().replace(path.namespaces.clone()),
+                    self.function_search_path.write().replace(path.text.clone()),
+                )
+            }),
+        };
+        *self.current_role.write() = settings.run_as.unwrap_or(role);
+        f()
     }
 
     /// The search path set with [`Connection::set_search_path`].

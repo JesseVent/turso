@@ -133,7 +133,7 @@ pub use walk::{
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     WalkControl,
 };
-pub(crate) use walk::{expression_can_fail_on_input, typed_node_volatility};
+pub(crate) use walk::{expression_can_fail_on_input, runs_subprogram, typed_node_volatility};
 
 /// Panics when code applies a SQLite rule, such as affinity, to a typed node. The dialect decides
 /// everything about such a node, so the caller has a bug. `node` is the variant name.

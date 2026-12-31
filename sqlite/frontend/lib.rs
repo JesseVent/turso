@@ -72,6 +72,23 @@ impl Dialect for SqliteDialect {
         Ok(())
     }
 
+    fn compile_function_body(
+        &self,
+        _schema: &Schema,
+        function: ast::FunctionId,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        unreachable!("SQLite has no typer, so no call names function {function:?}")
+    }
+
+    fn function_settings(
+        &self,
+        _schema: &Schema,
+        function: ast::FunctionId,
+    ) -> turso_core::dialect::FunctionSettings {
+        unreachable!("SQLite has no typer, so no call names function {function:?}")
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }

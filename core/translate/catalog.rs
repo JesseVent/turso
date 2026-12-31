@@ -147,6 +147,26 @@ impl<'a> CatalogContext<'a> {
         self.usage_role = UsageRole::of_statement(role);
     }
 
+    /// Makes the lookups those of the body of a function that has the role
+    /// `role` and the search path `search_path`. `role` is None for a
+    /// superuser, which needs no USAGE. As for [Self::require_usage_for],
+    /// start the typer again after it.
+    pub(super) fn look_up_as_function(
+        &mut self,
+        search_path: Option<&[String]>,
+        role: Option<RoleId>,
+    ) {
+        self.search_order_without_catalog = self.qualifiers.search_order_targets(search_path);
+        self.search_order = self.qualifiers.search_order_with_catalog(
+            search_path,
+            self.dialect.facts().schema.catalog_namespace_name,
+        );
+        self.usage_role = UsageRole::none();
+        if let Some(role) = role {
+            self.require_usage_for(role);
+        }
+    }
+
     /// Where the statement looks up a type, function, operator or catalog table that is written
     /// without a schema, in order. The dialect's catalog is the root namespace of main.
     pub(super) fn search_order(&self) -> &[NamespaceRef] {

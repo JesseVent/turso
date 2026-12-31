@@ -172,7 +172,13 @@ pub fn translate(
     resolver.typing.finish_statement(&mut program.parameters)?;
     program.statement_times_at_compile = resolver.typing.clock_times();
 
-    let required_permissions = resolver.required_permissions.take();
+    let mut required_permissions = resolver.required_permissions.take();
+    required_permissions.extend(
+        resolver
+            .fork_shared
+            .trigger_bodies
+            .take_function_permissions(),
+    );
     if !matches!(query_mode, QueryMode::Normal) {
         // EXPLAIN does not run the statement, so the statement cannot check
         // its privileges when it starts. As in PostgreSQL, a role may only
@@ -691,12 +697,17 @@ fn translate_statement(
     } else {
         None
     };
-    match stmt {
-        Statement::Query(bound) => compile_statement(bound, resolver, program, connection)?,
-        Statement::Other {
-            stmt, stored_names, ..
-        } => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
-    }
+    let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    shared
+        .trigger_bodies
+        .with_statement_writes(is_write, || match stmt {
+            Statement::Query(bound) => compile_statement(bound, resolver, program, connection),
+            Statement::Other {
+                stmt, stored_names, ..
+            } => {
+                translate_other_statement(stmt, resolver, program, connection, input, stored_names)
+            }
+        })?;
 
     if is_write {
         if registers_its_writes {

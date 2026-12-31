@@ -51,6 +51,7 @@ impl TyperState {
             leakproof: procform.proleakproof,
             result: DialectType::plain(TypeId(procform.prorettype)),
             sequence: None,
+            runs_as_subprogram: false,
         })
     }
 }

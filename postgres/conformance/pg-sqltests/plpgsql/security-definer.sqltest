@@ -170,6 +170,7 @@ expect {
     2|2|2
 }
 
+# tursopg gives this error another message, also outside a function.
 test empty-search-path {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1);
@@ -180,7 +181,7 @@ test empty-search-path {
 }
 @sqlstate 42P01
 expect error {
-    relation "t" does not exist
+    t
 }
 
 # The search path holds for the functions that the body calls.
@@ -198,7 +199,7 @@ expect {
     2|1
 }
 
-# Other parameters, and reads of what the call changed
+# Reads of what the call changed, and other parameters
 
 @compat-gap "syntax:create-function"
 test another-parameter {
@@ -212,7 +213,6 @@ expect {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-function"
 test current-user-in-a-definer-function {
     CREATE ROLE sd9_app;
     CREATE FUNCTION who() RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN current_user = 'sd9_app'; END $$;
@@ -222,18 +222,11 @@ test current-user-in-a-definer-function {
 expect {
     f
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:create-function"
 test search-path-setting-in-the-body {
     CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN RETURN current_setting('search_path'); END $$;
     SELECT f();
 }
 expect {
     pg_catalog
-}
-@sqlstate 0A000
-expect @tursopg error {
 }

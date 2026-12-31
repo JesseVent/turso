@@ -5564,10 +5564,16 @@ pub(super) fn op_program(
                         .get_or_insert_with(|| StatementTimes::new(now, connection));
                     statement.set_statement_times(times);
                     statement.set_query_deadline(state.query_deadline);
-                    let res = statement.step_subprogram_with_caller_registers(
-                        &mut state.registers,
-                        param_registers,
-                    );
+                    let mut step = || {
+                        statement.step_subprogram_with_caller_registers(
+                            &mut state.registers,
+                            param_registers,
+                        )
+                    };
+                    let res = match &subprogram.function_settings {
+                        Some(settings) => connection.in_function(settings, step),
+                        None => step(),
+                    };
                     match res {
                         Ok(step_result) => match step_result {
                             StepResult::Done => break,

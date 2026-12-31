@@ -30,6 +30,11 @@ impl BuiltSubprogram {
     pub(super) fn program(&self) -> &Arc<PreparedProgram> {
         &self.program
     }
+
+    /// Whether the subprogram reads or writes a database.
+    pub(super) fn reads_a_database(&self) -> bool {
+        !self.program.read_databases.is_empty() || !self.program.write_databases.is_empty()
+    }
 }
 
 /// Emits the call of `callee` in `program`, and adds the needs of `callee`

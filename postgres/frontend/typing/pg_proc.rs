@@ -8,7 +8,8 @@ use turso_pg_parser::errcodes;
 use crate::functions::error::Report;
 use crate::functions::lsyscache::{
     format_type_be, get_typtype, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLERANGEOID,
-    ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID, TYPTYPE_PSEUDO,
+    ANYMULTIRANGEOID, ANYRANGEOID, RECORDOID, TYPTYPE_BASE, TYPTYPE_DOMAIN, TYPTYPE_ENUM,
+    TYPTYPE_MULTIRANGE, TYPTYPE_PSEUDO, TYPTYPE_RANGE,
 };
 use crate::typing::catalog::Oid;
 use crate::typing::oids::*;
@@ -80,6 +81,43 @@ impl TyperState {
             }
         }
         Ok(has_polymorphic_argument)
+    }
+
+    /// The checks of `plpgsql_validator` on the types of a new function in PL/pgSQL that is not
+    /// a trigger function. Refuses the types that tursopg cannot keep in a variable of the body.
+    pub(crate) fn check_plpgsql_function_types(
+        &self,
+        return_type: Oid,
+        argument_types: &[Oid],
+    ) -> Result<()> {
+        if get_typtype(self, return_type)? == TYPTYPE_PSEUDO
+            && return_type != RECORDOID
+            && return_type != VOIDOID
+            && !is_polymorphic_type(return_type)
+        {
+            return Err(Report::new(
+                errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "PL/pgSQL functions cannot return type {}",
+                    format_type_be(self, return_type)?
+                ),
+            )
+            .into());
+        }
+        for &ty in argument_types.iter().chain([&return_type]) {
+            let is_scalar = matches!(
+                get_typtype(self, ty)?,
+                TYPTYPE_BASE | TYPTYPE_DOMAIN | TYPTYPE_ENUM | TYPTYPE_RANGE | TYPTYPE_MULTIRANGE
+            );
+            if !is_scalar && ty != VOIDOID {
+                return Err(Report::unsupported(format!(
+                    "a PL/pgSQL function with a value of type {} is not supported",
+                    format_type_be(self, ty)?
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Port of `check_valid_polymorphic_signature`.

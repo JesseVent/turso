@@ -18,7 +18,7 @@ use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{
     node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
-    PLpgSqlFunction, VariableSetKind,
+    PLpgSqlFunction, VariableSetKind, VariableSetStmt,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
@@ -66,7 +66,7 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(stmt, sql, body, &options).map(Some);
+        return check_plpgsql_function(stmt, sql, body, &options, &parameters).map(Some);
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -94,43 +94,47 @@ pub(crate) fn check_create_function(
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
-    check_option_features(&stmt.options, !parameters.is_empty())?;
+    check_option_features(
+        &stmt.options,
+        !parameters.is_empty(),
+        FunctionOptions::Inlined,
+    )?;
     Ok(None)
 }
 
-/// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
-/// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
+/// Refuses a function in PL/pgSQL that tursopg cannot define. `sql` is
 /// the text of the statement, which the PL/pgSQL compiler reads, and `body`
 /// is the text of the body in it. This function refuses a body that does not
 /// compile, checks the parts of the statement around the body, and gives the
 /// tree of the compiler. The frontend checks the statements of the body when
-/// it defines the function, and checks with the typer that the function
-/// returns trigger.
+/// it defines the function, and checks the types with the typer.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
     body: Option<&str>,
     options: &HashMap<&str, &DefElem>,
+    parameters: &[&FunctionParameter],
 ) -> Result<PLpgSqlFunction, ParseError> {
     let function = crate::plpgsql::compile(sql)?;
     if let Some(body) = body {
         crate::plpgsql::refuse_empty_format_before_using(body)?;
         crate::plpgsql::refuse_lossy_declarations(body)?;
     }
-    // The frontend checks the type itself with the typer. This check of the
-    // written name comes first, so that the error names what tursopg does not
-    // support before the checks of the body.
-    if !returns_trigger(stmt)? {
-        return Err(ParseError::not_supported(
-            "a PL/pgSQL function that does not return trigger",
-        ));
+    for parameter in parameters {
+        check_parameter_features(parameter)?;
     }
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     check_transform_and_window(options)?;
-    // The compiler refuses a trigger function with parameters.
-    check_option_features(&stmt.options, false)?;
+    // A call of a STRICT function in PL/pgSQL does not run the body when an
+    // argument is NULL.
+    let supported = if returns_trigger(stmt)? {
+        FunctionOptions::Inlined
+    } else {
+        FunctionOptions::Called
+    };
+    check_option_features(&stmt.options, false, supported)?;
     Ok(function)
 }
 
@@ -146,6 +150,18 @@ fn returns_trigger(stmt: &CreateFunctionStmt) -> Result<bool, ParseError> {
         _ => false,
     };
     Ok(is_trigger && return_type.array_bounds.is_empty())
+}
+
+/// The options that a kind of function can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionOptions {
+    /// A function in SQL, which is inlined, and a trigger function.
+    // FIXME(pg-triggers): PostgreSQL runs a trigger function with its own
+    // role and settings too.
+    Inlined,
+    /// A function in PL/pgSQL that a statement calls, which can have its own
+    /// role and search path.
+    Called,
 }
 
 /// Refuses the options TRANSFORM and WINDOW, which tursopg does not support
@@ -460,13 +476,16 @@ fn check_parameter_features(parameter: &FunctionParameter) -> Result<(), ParseEr
 fn check_option_features(
     options: &[pg_query::protobuf::Node],
     has_parameters: bool,
+    supported: FunctionOptions,
 ) -> Result<(), ParseError> {
     for def in def_elems(options)? {
         let clause = match def.defname.as_str() {
             "language" | "as" | "volatility" | "leakproof" | "parallel" | "cost" => continue,
             "strict" if bool_value(def) && has_parameters => "STRICT".to_string(),
             "strict" => continue,
-            "security" if bool_value(def) => "SECURITY DEFINER".to_string(),
+            "security" if bool_value(def) && supported == FunctionOptions::Inlined => {
+                "SECURITY DEFINER".to_string()
+            }
             "security" => continue,
             "rows" => unreachable!("ROWS needs SETOF, which is rejected first"),
             "support" => "SUPPORT".to_string(),
@@ -475,6 +494,11 @@ fn check_option_features(
                     if set.kind() == VariableSetKind::VarSetCurrent =>
                 {
                     "SET FROM CURRENT".to_string()
+                }
+                Some(Node::VariableSetStmt(set))
+                    if supported == FunctionOptions::Called && search_path(set).is_some() =>
+                {
+                    continue
                 }
                 _ => "SET".to_string(),
             },
@@ -485,6 +509,25 @@ fn check_option_features(
         )));
     }
     Ok(())
+}
+
+/// The names that `SET search_path = ...` gives, in their order. None for
+/// another parameter, and for a value that tursopg does not read, such as
+/// DEFAULT.
+pub(crate) fn search_path(set: &VariableSetStmt) -> Option<Vec<String>> {
+    if set.kind() != VariableSetKind::VarSetValue || !set.name.eq_ignore_ascii_case("search_path") {
+        return None;
+    }
+    set.args
+        .iter()
+        .map(|arg| match arg.node.as_ref()? {
+            Node::AConst(constant) => match constant.val.as_ref()? {
+                pg_query::protobuf::a_const::Val::Sval(name) => Some(name.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn bool_value(def: &DefElem) -> bool {

@@ -14,13 +14,16 @@
 //! that `user_id = auth.uid()` can use an index on `user_id`.
 //!
 //! PostgreSQL runs a trigger function only as a trigger, and tursopg refuses
-//! each call of one in SQL.
+//! each call of one in SQL. The engine runs the body of another function in
+//! PL/pgSQL as a subprogram of the statement that calls it
+//! ([`turso_core::Dialect::compile_function_body`]).
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::typing::{Oid, TyperState};
 use turso_core::ast;
+use turso_core::dialect::FunctionSearchPath;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
@@ -40,9 +43,9 @@ use turso_pg_parser::translator::{
 
 use crate::depends::{self, Address};
 use crate::error::{not_supported, sqlstate_error};
-use crate::functions::lsyscache::TRIGGEROID;
+use crate::functions::lsyscache::{TRIGGEROID, VOIDOID};
 use crate::namespace::acl::lookup_explicit_namespace;
-use crate::plpgsql::TriggerFunction;
+use crate::plpgsql::{CalledFunction, TriggerFunction};
 use crate::schema_state;
 use crate::typer::PgTyper;
 
@@ -77,6 +80,9 @@ pub(crate) struct Definition {
     pub(crate) source: String,
     body: Body,
     pub(crate) hints: FunctionPlannerHints,
+    pub(crate) security_definer: bool,
+    /// The search path of `SET search_path = ...`.
+    pub(crate) search_path: Option<FunctionSearchPath>,
 }
 
 /// The body of a function, by its language, in the form that tursopg runs.
@@ -87,6 +93,8 @@ enum Body {
     Sql(ast::Expr),
     /// For a trigger function in PL/pgSQL, the compiled body.
     Trigger(TriggerFunction),
+    /// For another function in PL/pgSQL, the compiled body.
+    Called(CalledFunction),
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -123,7 +131,7 @@ pub(crate) fn check_create<'a>(
     // A schema-qualified type name needs USAGE on the schema, as for a column type.
     let typer = schema_typer(schema)
         .role_typer(conn.current_role(), crate::typer::session_search_path(conn));
-    let definition = Definition::new(stmt.definition.clone(), &typer)?;
+    let definition = Definition::new(&stmt.name, stmt.definition.clone(), &typer)?;
     typer.check_procedure_signature(definition.return_type, &definition.argument_types)?;
 
     let argument_count = definition.parameters.len();
@@ -711,14 +719,14 @@ impl SqlFunction {
                 // CREATE FUNCTION accepted the statement, so only a damaged
                 // row has a definition that fails, such as a body that the
                 // PL/pgSQL compiler refuses.
-                Definition::of_stored_types(parsed, argument_types, return_type).map_err(|error| {
-                    match error {
+                Definition::of_stored_types(&name, parsed, argument_types, return_type).map_err(
+                    |error| match error {
                         LimboError::Corrupt(_) => error,
                         error => LimboError::Corrupt(format!(
                             "the stored definition of function {name} cannot be read: {error}"
                         )),
-                    }
-                })
+                    },
+                )
             })?;
         Ok(Self {
             oid,
@@ -805,15 +813,23 @@ impl Definition {
     pub(crate) fn sql_body(&self) -> Option<&ast::Expr> {
         match &self.body {
             Body::Sql(body) => Some(body),
-            Body::Trigger(_) => None,
+            Body::Trigger(_) | Body::Called(_) => None,
         }
     }
 
     /// The compiled body of a trigger function. None for a function in SQL.
     pub(crate) fn trigger_body(&self) -> Option<&TriggerFunction> {
         match &self.body {
-            Body::Sql(_) => None,
+            Body::Sql(_) | Body::Called(_) => None,
             Body::Trigger(function) => Some(function),
+        }
+    }
+
+    /// The compiled body of a function in PL/pgSQL that a statement calls.
+    pub(crate) fn called_body(&self) -> Option<&CalledFunction> {
+        match &self.body {
+            Body::Sql(_) | Body::Trigger(_) => None,
+            Body::Called(function) => Some(function),
         }
     }
 
@@ -821,40 +837,39 @@ impl Definition {
     pub(crate) fn language(&self) -> Oid {
         match self.body {
             Body::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
-            Body::Trigger(_) => crate::type_catalog::plpgsql_language_oid(),
+            Body::Trigger(_) | Body::Called(_) => crate::type_catalog::plpgsql_language_oid(),
         }
     }
 
     /// Checks the definition `parsed` of a CREATE FUNCTION statement, looks up its types with
     /// `typer`, and numbers the parameters that the body of a function in SQL reads by name. The
     /// body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
-    fn new(parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
+    fn new(name: &str, parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
         let argument_types = parsed
             .parameters
             .iter()
             .map(|parameter| typer.sql_function_parameter_type(&parameter.ty))
             .collect::<turso_core::Result<Vec<Oid>>>()?;
         let return_type = type_oids(typer, std::slice::from_ref(&parsed.return_type))?[0];
-        // PostgreSQL defines any function in PL/pgSQL, and tursopg only a trigger function.
         if matches!(parsed.body, FunctionBody::Plpgsql(_)) && return_type != TRIGGEROID {
-            return Err(not_supported(
-                "a PL/pgSQL function that does not return trigger",
-            ));
+            typer.check_plpgsql_function_types(return_type, &argument_types)?;
         }
-        Self::with_types(parsed, argument_types, return_type)
+        Self::with_types(name, parsed, argument_types, return_type)
     }
 
     /// A stored function's definition. Types are stored as oids, so a later search path cannot
     /// change them.
     fn of_stored_types(
+        name: &str,
         parsed: FunctionDefinition,
         argument_types: Vec<Oid>,
         return_type: Oid,
     ) -> turso_core::Result<Self> {
-        Self::with_types(parsed, argument_types, return_type)
+        Self::with_types(name, parsed, argument_types, return_type)
     }
 
     fn with_types(
+        name: &str,
         parsed: FunctionDefinition,
         argument_types: Vec<Oid>,
         return_type: Oid,
@@ -866,6 +881,8 @@ impl Definition {
             source,
             body,
             hints,
+            security_definer,
+            search_path,
         } = parsed;
         assert_eq!(
             argument_types.len(),
@@ -879,14 +896,13 @@ impl Definition {
             {
                 Body::Trigger(crate::plpgsql::compile_trigger_function(&function)?)
             }
-            // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
-            // of the functions table has another one.
-            FunctionBody::Plpgsql(_) => {
-                return Err(LimboError::Corrupt(
-                    "the stored definition of a function is in PL/pgSQL, and the function is \
-                     not a trigger function"
-                        .to_string(),
-                ));
+            FunctionBody::Plpgsql(function) => {
+                Body::Called(crate::plpgsql::compile_called_function(
+                    name,
+                    &function,
+                    &parameters,
+                    return_type == VOIDOID,
+                )?)
             }
         };
         Ok(Self {
@@ -897,6 +913,15 @@ impl Definition {
             source,
             body,
             hints,
+            security_definer,
+            search_path: search_path.map(|names| FunctionSearchPath {
+                text: names
+                    .iter()
+                    .map(|name| turso_pg_parser::quote_identifier(name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                namespaces: crate::session::schemas_of_search_path(names),
+            }),
         })
     }
 }
