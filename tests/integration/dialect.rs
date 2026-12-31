@@ -9862,10 +9862,10 @@ fn typed_trigger_body_names_a_column_that_reads_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
 }
 
-/// The SQLite dialect, whose triggers run a body that the operations of the builder for errors
-/// write, in place of their commands. The PostgreSQL frontend writes these operations only with
-/// a typer, so SQL does not reach them without one. The body of the trigger `after_end` appends
-/// a statement after the end of its code.
+/// The SQLite dialect, whose triggers run a body that the operations of the builder for
+/// branches and errors write, in place of their commands. The PostgreSQL frontend writes these
+/// operations only with a typer, so SQL does not reach them without one. The body of the
+/// trigger `after_end` appends a statement after the end of its code.
 struct BodyOperationsDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
@@ -9876,32 +9876,50 @@ impl Dialect for BodyOperationsDialect {
         trigger: &turso_core::schema::Trigger,
         builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        use turso_core::trigger_body::{BodyError, ErrorField, IfNull, TextPart};
+        use turso_core::trigger_body::{
+            BodyError, ErrorField, IfNull, TextPart, TriggerBodyBuilder,
+        };
         if trigger.name == "after_end" {
             builder.append_skip_row();
             return builder.append_statement(statement("INSERT INTO log VALUES ('never')"));
         }
-        builder.append_statement(statement("INSERT INTO log VALUES ('before the error')"))?;
+        type Branch = Box<dyn FnOnce(&mut TriggerBodyBuilder<'_>) -> Result<()>>;
+        let log_a: Branch = Box::new(|builder| {
+            builder.append_statement(statement("INSERT INTO log VALUES ('true ' || NEW.a)"))
+        });
+        let keep_row: Branch = Box::new(|builder| {
+            builder.append_return();
+            Ok(())
+        });
         let missing = IfNull::Fail {
             code: "XX002",
             message: "b is NULL",
         };
-        builder.append_error(BodyError {
-            code: "XX001",
-            texts: vec![
-                (
-                    ErrorField::Message,
-                    vec![
-                        TextPart::Fixed("a is ".to_string()),
-                        TextPart::Value(expression("NEW.a"), IfNull::Text("NULL")),
-                    ],
-                ),
-                (
-                    ErrorField::Hint,
-                    vec![TextPart::Value(expression("NEW.b"), missing)],
-                ),
-            ],
-        })
+        let branches = [
+            (expression("NEW.a"), log_a),
+            (expression("NEW.b = 'r'"), keep_row),
+        ];
+        builder.append_if(branches, |builder| {
+            builder.append_statement(statement("INSERT INTO log VALUES ('before the error')"))?;
+            builder.append_error(BodyError {
+                code: "XX001",
+                texts: vec![
+                    (
+                        ErrorField::Message,
+                        vec![
+                            TextPart::Fixed("a is ".to_string()),
+                            TextPart::Value(expression("NEW.a"), IfNull::Text("NULL")),
+                        ],
+                    ),
+                    (
+                        ErrorField::Hint,
+                        vec![TextPart::Value(expression("NEW.b"), missing)],
+                    ),
+                ],
+            })
+        })?;
+        // The first branch does not end, so the code goes on after the branches.
+        builder.append_statement(statement("INSERT INTO log VALUES ('after')"))
     }
 }
 
@@ -9945,21 +9963,23 @@ fn body_operations_db(path: &str, trigger: &str) -> Arc<Connection> {
     conn
 }
 
-/// Without a typer, an error of a trigger body shows each value as it is stored. A statement
-/// that fails with the error keeps none of its changes, also in a transaction that goes on after
-/// it.
+/// Without a typer, a branch of a trigger body tests its condition as SQLite tests a value, and
+/// an error shows each value as it is stored. A branch that returns skips the code after the
+/// branches. A statement that fails with the error keeps none of its changes, also in a
+/// transaction that goes on after it.
 #[test]
-fn untyped_errors_of_a_trigger_body() {
-    let conn = body_operations_db("untyped-errors.db", "errors");
+fn untyped_branches_and_errors_of_a_trigger_body() {
+    let conn = body_operations_db("untyped-branches.db", "branches");
     let error = |sql: &str| match conn.execute(sql) {
         Err(LimboError::Dialect(error)) => (error.code, error.message, error.detail, error.hint),
         other => panic!("{sql}: {other:?}"),
     };
     let hint = |text: &str| Some(text.to_string());
     conn.execute("BEGIN").unwrap();
-    conn.execute("INSERT INTO log VALUES ('kept')").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, 'x')").unwrap();
+    conn.execute("INSERT INTO t VALUES (0, 'r')").unwrap();
     assert_eq!(
-        error("INSERT INTO t VALUES (0, 'z')"),
+        error("INSERT INTO t VALUES (3, 'y'), (0, 'z')"),
         ("XX001", "a is 0".to_string(), None, hint("z"))
     );
     assert_eq!(
@@ -9971,10 +9991,13 @@ fn untyped_errors_of_a_trigger_body() {
         ("XX002", "b is NULL".to_string(), None, None)
     );
     conn.execute("COMMIT").unwrap();
-    assert!(first_column(&conn, "SELECT a FROM t").is_empty());
+    assert_eq!(
+        first_column(&conn, "SELECT a FROM t ORDER BY a"),
+        [Value::from_i64(0), Value::from_i64(2)]
+    );
     assert_eq!(
         first_column(&conn, "SELECT line FROM log"),
-        [Value::build_text("kept")]
+        [Value::build_text("true 2"), Value::build_text("after")]
     );
 }
 
