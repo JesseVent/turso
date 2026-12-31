@@ -1002,7 +1002,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     fn assert_reachable(&self) {
         assert!(
             !self.ended,
-            "an operation of a body after the end of its code"
+            "an operation of {} after the end of the code of its body",
+            match self.owner {
+                BodyOwner::Trigger { trigger, .. } => format!("trigger \"{}\"", trigger.name),
+                BodyOwner::Function { .. } => "a function".to_string(),
+            }
         );
     }
 
