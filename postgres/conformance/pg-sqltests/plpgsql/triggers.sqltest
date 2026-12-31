@@ -160,7 +160,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a body without RETURN in a PL/pgSQL function is not supported
+    a body that can end without RETURN in a PL/pgSQL function is not supported
 }
 
 # A statement that changes no row does not run the function.
@@ -177,7 +177,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    a body without RETURN in a PL/pgSQL function is not supported
+    a body that can end without RETURN in a PL/pgSQL function is not supported
 }
 
 # CREATE TRIGGER

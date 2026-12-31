@@ -7,40 +7,69 @@
 //! of core, with the public methods of the builder.
 //!
 //! tursopg runs a body that is one block of assignments to columns of NEW,
-//! such as `NEW.b := NEW.a * 10`, and of `RETURN NEW`, `RETURN OLD` and
-//! `RETURN NULL` statements, without variables and without an EXCEPTION
-//! section. CREATE FUNCTION refuses the other bodies with
-//! feature_not_supported.
+//! such as `NEW.b := NEW.a * 10`, of RAISE EXCEPTION statements, and of
+//! `RETURN NEW`, `RETURN OLD` and `RETURN NULL` statements, without variables
+//! and without an EXCEPTION section. CREATE FUNCTION refuses the
+//! other bodies with feature_not_supported.
 
 use serde_json::Value;
 use turso_core::ast::{self, TriggerEvent, TriggerTime};
 use turso_core::schema::{BTreeTable, Column, Trigger};
-use turso_core::trigger_body::TriggerBodyBuilder;
+use turso_core::trigger_body::{BodyError, ErrorField, IfNull, TextPart, TriggerBodyBuilder};
 use turso_core::{LimboError, Result};
-use turso_pg_parser::errcodes::ERRCODE_UNDEFINED_COLUMN;
+use turso_pg_parser::errcodes::{
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_RAISE_EXCEPTION, ERRCODE_UNDEFINED_COLUMN,
+};
 use turso_pg_parser::pg_query::protobuf::node::Node;
 use turso_pg_parser::pg_query::protobuf::p_lpg_sql_datum::Node as Datum;
-use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as Statement;
+use turso_pg_parser::pg_query::protobuf::p_lpg_sql_stmt::Node as StatementNode;
 use turso_pg_parser::pg_query::protobuf::{
-    Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmtAssign, PLpgSqlStmtReturn,
+    Node as Tree, PLpgSqlExpr, PLpgSqlFunction, PLpgSqlRaiseOptionType, PLpgSqlStmt,
+    PLpgSqlStmtAssign, PLpgSqlStmtRaise, PLpgSqlStmtReturn,
 };
 use turso_pg_parser::translator::{is_system_column, FunctionVolatility};
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
+use expression::Expression;
 
-/// A trigger function in the form that tursopg runs: the assignments to the
-/// columns of NEW that its body makes, in their order, and the row that it
-/// returns. This is the compiled form of a trigger function, which the
+/// A trigger function in the form that tursopg runs: the statements of its
+/// body. This is the compiled form of a trigger function, which the
 /// definition of the function keeps.
 #[derive(Debug, Clone)]
 pub(crate) struct TriggerFunction {
-    assignments: Vec<Assignment>,
-    returned: ReturnedRow,
+    body: Vec<Statement>,
 }
 
-/// The row that a trigger function returns to the statement that fires its
-/// trigger: the value of the first RETURN of the body, which ends the
-/// function.
+/// A statement of a trigger function that tursopg runs.
+#[derive(Debug, Clone)]
+enum Statement {
+    Assign(Assignment),
+    /// A RETURN, which ends the function with a row.
+    Return(ReturnedRow),
+    /// A RAISE EXCEPTION, which ends the function with an error.
+    Raise(Raise),
+}
+
+impl Statement {
+    /// Whether the function ends at this statement, so that no statement
+    /// after it runs.
+    fn ends(&self) -> bool {
+        match self {
+            Self::Assign(_) => false,
+            Self::Return(_) | Self::Raise(_) => true,
+        }
+    }
+}
+
+/// Whether the function ends at the end of `statements`, the statements of
+/// a list that run. A list that ends keeps no statement after the one that
+/// ends it.
+fn ends(statements: &[Statement]) -> bool {
+    statements.last().is_some_and(Statement::ends)
+}
+
+/// The row that a RETURN of a trigger function returns to the statement that
+/// fires its trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReturnedRow {
     New,
@@ -57,19 +86,23 @@ struct Assignment {
     value: Expression,
 }
 
-/// An expression of the body of a trigger function, such as the value of an
-/// assignment.
+/// A RAISE EXCEPTION statement: the texts of its error, in the order in
+/// which PL/pgSQL computes them. The message of the format comes first, then
+/// the options of USING.
 #[derive(Debug, Clone)]
-struct Expression {
-    /// The expression, in which `NEW.x` and `OLD.x` are qualified names. The
-    /// builder of the body reads them as the columns of the rows of the
-    /// trigger.
-    expr: ast::Expr,
-    /// The fields of NEW and OLD that the expression reads, in the order of
-    /// the text.
-    reads: Vec<RowField>,
-    /// Whether the expression has a subquery.
-    has_subquery: bool,
+struct Raise {
+    texts: Vec<(ErrorField, Vec<RaisePart>)>,
+}
+
+/// A part of a text of a RAISE EXCEPTION.
+#[derive(Debug, Clone)]
+enum RaisePart {
+    /// A text of the format.
+    Text(String),
+    /// A parameter of the format, in the place of a `%`.
+    Parameter(Expression),
+    /// The value of an option of USING.
+    Option(Expression),
 }
 
 /// A field of the NEW or the OLD row of a trigger function, such as `NEW.a`.
@@ -103,10 +136,8 @@ impl Row {
 }
 
 /// Writes into `builder` the body of `trigger`, whose function is
-/// `function`, with the volatility `volatility`: the assignments of the
-/// function, and then the RETURN. The row that the function returns decides
-/// what the statement does with the row, as in PostgreSQL. In PostgreSQL,
-/// OLD is NULL in an INSERT trigger, and NEW is NULL in a DELETE trigger.
+/// `function`, with the volatility `volatility`. In PostgreSQL, OLD is NULL
+/// in an INSERT trigger, and NEW is NULL in a DELETE trigger.
 pub(crate) fn write_trigger_body(
     function: &TriggerFunction,
     volatility: FunctionVolatility,
@@ -118,16 +149,44 @@ pub(crate) fn write_trigger_body(
         trigger.time == TriggerTime::Before,
         "tursopg stores only BEFORE triggers in pg_trigger"
     );
-    for assignment in &function.assignments {
-        write_assignment(assignment, volatility, trigger, builder)?;
+    write_statements(&function.body, volatility, trigger, builder)
+}
+
+/// Writes `statements`, a list of statements of the body of `trigger`, whose
+/// function has the volatility `volatility`, into `builder`.
+fn write_statements(
+    statements: &[Statement],
+    volatility: FunctionVolatility,
+    trigger: &Trigger,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<()> {
+    for statement in statements {
+        match statement {
+            Statement::Assign(assignment) => {
+                write_assignment(assignment, volatility, trigger, builder)?
+            }
+            Statement::Return(row) => write_return(*row, trigger, builder)?,
+            Statement::Raise(raise) => write_raise(raise, volatility, trigger, builder)?,
+        }
     }
-    let returned = function.returned;
-    match (&trigger.event, returned) {
+    Ok(())
+}
+
+/// Writes a RETURN of `row` into `builder`, the body of `trigger`. The row
+/// decides what the statement does with the row of the trigger, as in
+/// PostgreSQL.
+fn write_return(
+    row: ReturnedRow,
+    trigger: &Trigger,
+    builder: &mut TriggerBodyBuilder<'_>,
+) -> Result<()> {
+    match (&trigger.event, row) {
         (TriggerEvent::UpdateOf(_), _) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
-        // The statement writes or deletes the row.
+        // The statement writes or deletes the row after the body, which ends
+        // with the RETURN.
         (TriggerEvent::Insert | TriggerEvent::Update, ReturnedRow::New)
-        | (TriggerEvent::Delete, ReturnedRow::Old) => Ok(()),
-        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(trigger, builder),
+        | (TriggerEvent::Delete, ReturnedRow::Old) => {}
+        (TriggerEvent::Update, ReturnedRow::Old) => keep_old_row(trigger, builder)?,
         // The statement does not write or delete the row, and the later
         // triggers of the row do not run, as when a BEFORE trigger of
         // PostgreSQL returns NULL.
@@ -138,11 +197,9 @@ pub(crate) fn write_trigger_body(
         // triggers, as RI_FKey_cascade_del does, replace this.
         (TriggerEvent::Insert, ReturnedRow::Old)
         | (TriggerEvent::Delete, ReturnedRow::New)
-        | (_, ReturnedRow::Null) => {
-            builder.append_skip_row();
-            Ok(())
-        }
+        | (_, ReturnedRow::Null) => builder.append_skip_row(),
     }
+    Ok(())
 }
 
 /// Writes `assignment` into `builder`, the body of `trigger`, whose function
@@ -156,7 +213,7 @@ fn write_assignment(
     let table = builder.table();
     // PostgreSQL reads the target before the value.
     let column = field_of(table, Row::New, &assignment.column)?;
-    check_expression(&assignment.value, volatility, trigger, table)?;
+    let value = assignment.value.checked(volatility, trigger, table)?;
     // In PostgreSQL, NEW is a NULL row in a DELETE trigger, and an
     // assignment to a field makes it a row that is not NULL. The body of a
     // DELETE trigger in core has no NEW row.
@@ -175,73 +232,45 @@ fn write_assignment(
             column.name, trigger.name
         )));
     }
-    builder.append_new_row_assignment(
-        &ast::Name::exact(column.name.clone()),
-        assignment.value.expr.clone(),
-    )
+    builder.append_new_row_assignment(&ast::Name::exact(column.name.clone()), value)
 }
 
-/// Checks `expression`, an expression of the body of `trigger`, whose
-/// function has the volatility `volatility`, when core compiles the body for
-/// a statement that fires the trigger. Each expression of the body goes
-/// through this check. PostgreSQL finds a field that NEW or OLD does not have
-/// when the expression runs. tursopg finds it when it prepares the
-/// statement, so that statement fails also when no row fires the trigger.
-fn check_expression(
-    expression: &Expression,
+/// Writes `raise` into `builder`, the body of `trigger`, whose function has
+/// the volatility `volatility`. A parameter of the format that is NULL writes
+/// `<NULL>`, and an option of USING that is NULL fails with 22004, as in
+/// PostgreSQL.
+fn write_raise(
+    raise: &Raise,
     volatility: FunctionVolatility,
     trigger: &Trigger,
-    table: &BTreeTable,
+    builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    let reads = expression
-        .reads
-        .iter()
-        .map(|read| {
-            if !read.has_datum {
-                return Err(no_field(read.row, &read.field));
-            }
-            Ok((read.row, field_of(table, read.row, &read.field)?))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // In PostgreSQL, OLD is a NULL row in an INSERT trigger, and each of its
-    // fields is NULL. The body of an INSERT trigger in core has no OLD row.
-    if trigger.event == TriggerEvent::Insert && reads.iter().any(|(row, _)| *row == Row::Old) {
-        return Err(not_supported(format!(
-            "a read of OLD in BEFORE INSERT trigger \"{}\"",
-            trigger.name
-        )));
+    let mut texts = Vec::with_capacity(raise.texts.len());
+    for (field, parts) in &raise.texts {
+        let mut text = Vec::with_capacity(parts.len());
+        for part in parts {
+            text.push(match part {
+                RaisePart::Text(fixed) => TextPart::Fixed(fixed.clone()),
+                RaisePart::Parameter(parameter) => {
+                    let value = parameter.checked(volatility, trigger, builder.table())?;
+                    TextPart::Value(value, IfNull::Text("<NULL>"))
+                }
+                RaisePart::Option(option) => {
+                    let value = option.checked(volatility, trigger, builder.table())?;
+                    let fail = IfNull::Fail {
+                        code: ERRCODE_NULL_VALUE_NOT_ALLOWED,
+                        message: "RAISE statement option cannot be null",
+                    };
+                    TextPart::Value(value, fail)
+                }
+            });
+        }
+        texts.push((*field, text));
     }
-    // FIXME(pg-triggers): In PostgreSQL, NEW holds NULL for a stored
-    // generated column in a BEFORE trigger, because the statement computes
-    // the column after its BEFORE triggers. In core, NEW holds the value that
-    // the statement computed before the triggers. NEW without these values
-    // replaces this refusal.
-    if let Some((_, generated)) = reads
-        .iter()
-        .find(|(row, column)| *row == Row::New && column.is_generated())
-    {
-        return Err(not_supported(format!(
-            "a read of the generated column NEW.{} in trigger \"{}\"",
-            generated.name, trigger.name
-        )));
-    }
-    // FIXME(pg-snapshot): A function that is not VOLATILE reads the tables
-    // as the statement that fires the trigger found them, and does not see
-    // the rows that the statement wrote before. A subquery in core reads
-    // these rows. A subquery that reads the snapshot of the statement
-    // replaces this refusal.
-    let volatility = match volatility {
-        FunctionVolatility::Volatile => None,
-        FunctionVolatility::Stable => Some("STABLE"),
-        FunctionVolatility::Immutable => Some("IMMUTABLE"),
-    };
-    if let Some(volatility) = volatility.filter(|_| expression.has_subquery) {
-        return Err(not_supported(format!(
-            "a subquery in trigger \"{}\", whose function is {volatility},",
-            trigger.name
-        )));
-    }
-    Ok(())
+    builder.append_error(BodyError {
+        code: ERRCODE_RAISE_EXCEPTION,
+        texts,
+    })
 }
 
 /// The column of `table` that the field `field` of `row` is. Fails with the
@@ -308,37 +337,48 @@ pub(crate) fn compile_trigger_function(function: &PLpgSqlFunction) -> Result<Tri
     if block.exceptions.is_some() {
         return Err(not_supported("an EXCEPTION section"));
     }
-    let mut assignments = Vec::new();
-    let mut returned = None;
-    for statement in &block.body {
-        let statement = statement.node.as_ref().ok_or_else(|| {
-            LimboError::InternalError("a PL/pgSQL statement without a kind".into())
-        })?;
-        match statement {
-            Statement::StmtReturn(stmt) => {
-                let row = row_of_return(function, stmt)?.ok_or_else(|| {
-                    not_supported("a RETURN of a value other than NEW, OLD or NULL")
-                })?;
-                // The first RETURN ends the function.
-                returned.get_or_insert(row);
-            }
-            Statement::StmtAssign(stmt) => {
-                let assignment = compile_assignment(function, stmt)?;
-                // The statements after the first RETURN do not run.
-                if returned.is_none() {
-                    assignments.push(assignment);
-                }
-            }
-            other => return Err(not_supported(statement_name(other))),
+    let body = compile_statements(function, &block.body)?;
+    // PostgreSQL accepts a body that can end without RETURN, and fails with
+    // 2F005 when the function gets to its end. tursopg refuses it.
+    if !ends(&body) {
+        return Err(not_supported("a body that can end without RETURN"));
+    }
+    Ok(TriggerFunction { body })
+}
+
+/// Compiles `statements`, a list of statements of `function`. Leaves out
+/// the statements after a statement that ends the function, which do not
+/// run, but refuses them as the statements that run.
+fn compile_statements(
+    function: &PLpgSqlFunction,
+    statements: &[PLpgSqlStmt],
+) -> Result<Vec<Statement>> {
+    let mut compiled: Vec<Statement> = Vec::with_capacity(statements.len());
+    for statement in statements {
+        let statement = compile_statement(function, statement)?;
+        if !ends(&compiled) {
+            compiled.push(statement);
         }
     }
-    // PostgreSQL accepts a body without RETURN, and fails with 2F005 when
-    // the function ends without RETURN. Only a RETURN ends a body that
-    // tursopg runs, so a body without RETURN always ends without one.
-    let returned = returned.ok_or_else(|| not_supported("a body without RETURN"))?;
-    Ok(TriggerFunction {
-        assignments,
-        returned,
+    Ok(compiled)
+}
+
+/// Compiles `statement`, a statement of `function`.
+fn compile_statement(function: &PLpgSqlFunction, statement: &PLpgSqlStmt) -> Result<Statement> {
+    let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
+    let statement = statement
+        .node
+        .as_ref()
+        .ok_or_else(|| LimboError::InternalError("a PL/pgSQL statement without a kind".into()))?;
+    Ok(match statement {
+        StatementNode::StmtReturn(stmt) => {
+            let row = row_of_return(function, stmt)?
+                .ok_or_else(|| not_supported("a RETURN of a value other than NEW, OLD or NULL"))?;
+            Statement::Return(row)
+        }
+        StatementNode::StmtAssign(stmt) => Statement::Assign(compile_assignment(function, stmt)?),
+        StatementNode::StmtRaise(stmt) => Statement::Raise(compile_raise(function, stmt)?),
+        other => return Err(not_supported(statement_name(other))),
     })
 }
 
@@ -417,6 +457,140 @@ fn compile_assignment(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtAssign) -> R
         column: column.clone(),
         value: compile_expression(function, &tree, value)?,
     })
+}
+
+/// The level of RAISE EXCEPTION: ERROR in elog.h of PostgreSQL.
+const RAISE_EXCEPTION_LEVEL: i32 = 21;
+
+/// Compiles the RAISE statement `stmt` of `function`. Refuses the levels
+/// other than EXCEPTION, the RAISE of a condition, the options of USING
+/// other than MESSAGE, DETAIL and HINT, and an option that is given two
+/// times. PostgreSQL refuses an option that is given two times when the
+/// RAISE runs.
+fn compile_raise(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtRaise) -> Result<Raise> {
+    let not_supported = |what: &str| not_supported(format!("{what} in a PL/pgSQL function"));
+    // The server of tursopg cannot send the notice of a lower level.
+    if stmt.elog_level != RAISE_EXCEPTION_LEVEL {
+        return Err(not_supported(&format!(
+            "RAISE {}",
+            level_name(stmt.elog_level)
+        )));
+    }
+    // A condition, as in `RAISE unique_violation` or `RAISE SQLSTATE
+    // '22012'`, gives the code of the error. The code of an error of a
+    // trigger body is a `&'static str` (BodyError::code), so it cannot be a
+    // code from the text of the function.
+    if !stmt.condname.is_empty() {
+        return Err(not_supported("RAISE of a condition"));
+    }
+    let mut texts = Vec::with_capacity(1 + stmt.options.len());
+    // libpg_query gives the same empty message for a RAISE without a format,
+    // such as `RAISE EXCEPTION USING MESSAGE = 'm'`, and for the format ''.
+    // The parser refuses the format '' before USING (see the FIXME of
+    // refuse_empty_format_before_using), so an empty message here with
+    // options is no format.
+    if !stmt.message.is_empty() {
+        texts.push((ErrorField::Message, message_parts(function, stmt)?));
+    }
+    for option in &stmt.options {
+        let option_type = option.opt_type();
+        let name = option_type
+            .as_str_name()
+            .trim_start_matches("PLPGSQL_RAISEOPTION_");
+        let field = match option_type {
+            PLpgSqlRaiseOptionType::PlpgsqlRaiseoptionMessage => ErrorField::Message,
+            PLpgSqlRaiseOptionType::PlpgsqlRaiseoptionDetail => ErrorField::Detail,
+            PLpgSqlRaiseOptionType::PlpgsqlRaiseoptionHint => ErrorField::Hint,
+            // ERRCODE gives the code of the error, which BodyError::code
+            // cannot hold (see the condition above). The error of core has no
+            // fields for the names that the other options give.
+            _ => return Err(not_supported(&format!("RAISE with the option {name}"))),
+        };
+        if texts.iter().any(|(given, _)| *given == field) {
+            return Err(not_supported(&format!(
+                "a RAISE that gives {name} two times"
+            )));
+        }
+        let expr = option.expr.as_ref().ok_or_else(|| {
+            LimboError::InternalError("an option of RAISE without a value".into())
+        })?;
+        let value = compile_value(function, expr, "an option of RAISE")?;
+        texts.push((field, vec![RaisePart::Option(value)]));
+    }
+    if !texts.iter().any(|(field, _)| *field == ErrorField::Message) {
+        // libpg_query gives the same tree for the format '' without USING,
+        // which gives an empty message, and for a bare RAISE, which raises
+        // again the error that an EXCEPTION section caught.
+        if stmt.options.is_empty() {
+            return Err(not_supported(
+                "a RAISE without a message or with an empty message",
+            ));
+        }
+        // Without a message, PostgreSQL gives the SQLSTATE as the message.
+        // tursopg refuses the RAISE of a condition and ERRCODE, so the
+        // SQLSTATE is P0001.
+        let sqlstate = RaisePart::Text(ERRCODE_RAISE_EXCEPTION.to_string());
+        texts.insert(0, (ErrorField::Message, vec![sqlstate]));
+    }
+    Ok(Raise { texts })
+}
+
+/// The name of `level`, a level of RAISE other than EXCEPTION.
+fn level_name(level: i32) -> &'static str {
+    // The levels of elog.h that the PL/pgSQL compiler gives a RAISE.
+    match level {
+        14 => "DEBUG",
+        15 => "LOG",
+        17 => "INFO",
+        18 => "NOTICE",
+        19 => "WARNING",
+        _ => unreachable!("the PL/pgSQL compiler gives a RAISE no level {level}"),
+    }
+}
+
+/// The parts of the message of the RAISE `stmt` of `function`: the texts of
+/// its format, with the next parameter in the place of each `%`, and one `%`
+/// for each `%%`. The text of a parameter is not read as a format.
+fn message_parts(function: &PLpgSqlFunction, stmt: &PLpgSqlStmtRaise) -> Result<Vec<RaisePart>> {
+    let mut parameters = stmt.params.iter();
+    let mut parts = Vec::with_capacity(2 * stmt.params.len() + 1);
+    let mut text = String::new();
+    let mut chars = stmt.message.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' || chars.next_if_eq(&'%').is_some() {
+            text.push(c);
+            continue;
+        }
+        let parameter = parameters
+            .next()
+            .expect("the PL/pgSQL compiler checks that a RAISE has a parameter for each %");
+        if !text.is_empty() {
+            parts.push(RaisePart::Text(std::mem::take(&mut text)));
+        }
+        let parameter = compile_value(function, parameter, "a parameter of RAISE")?;
+        parts.push(RaisePart::Parameter(parameter));
+    }
+    assert!(
+        parameters.next().is_none(),
+        "the PL/pgSQL compiler checks that a RAISE has a % for each parameter"
+    );
+    if !text.is_empty() {
+        parts.push(RaisePart::Text(text));
+    }
+    Ok(parts)
+}
+
+/// Compiles `expr`, an expression of `function` that `what` names in an
+/// error. Refuses an expression that is a query with FROM or another clause,
+/// and an expression that tursopg cannot read (see [compile_expression]).
+fn compile_value(function: &PLpgSqlFunction, expr: &PLpgSqlExpr, what: &str) -> Result<Expression> {
+    let Some((tree, value)) = turso_pg_parser::plpgsql::value(expr).map_err(sql_parse_error)?
+    else {
+        return Err(not_supported(format!(
+            "{what} that is a query with FROM or another clause in a PL/pgSQL function"
+        )));
+    };
+    compile_expression(function, &tree, value)
 }
 
 /// Compiles `expr`, an expression of `function` whose parse tree is `tree`.
@@ -541,11 +715,7 @@ fn compile_expression(
             (None, _) => {}
         }
     }
-    Ok(Expression {
-        expr,
-        reads: fields,
-        has_subquery,
-    })
+    Ok(Expression::new(expr, fields, has_subquery))
 }
 
 /// Whether the PL/pgSQL compiler made a datum for the field `field` of `row`
@@ -656,38 +826,154 @@ fn is_null(expr: &PLpgSqlExpr) -> Result<bool> {
 
 /// The statement as an error message names it. The names are the names of
 /// PostgreSQL's plpgsql_stmt_typename.
-fn statement_name(statement: &Statement) -> &'static str {
+fn statement_name(statement: &StatementNode) -> &'static str {
     match statement {
-        Statement::StmtBlock(_) => "a nested block",
-        Statement::StmtAssign(_) => "an assignment",
-        Statement::StmtIf(_) => "IF",
-        Statement::StmtCase(_) => "CASE",
-        Statement::StmtLoop(_) => "LOOP",
-        Statement::StmtWhile(_) => "WHILE",
-        Statement::StmtFori(_) => "FOR with an integer loop variable",
-        Statement::StmtFors(_) => "FOR over SELECT rows",
-        Statement::StmtForc(_) => "FOR over a cursor",
-        Statement::StmtForeachA(_) => "FOREACH over an array",
-        Statement::StmtExit(exit) if exit.is_exit => "EXIT",
-        Statement::StmtExit(_) => "CONTINUE",
-        Statement::StmtReturn(_) => "RETURN",
-        Statement::StmtReturnNext(_) => "RETURN NEXT",
-        Statement::StmtReturnQuery(_) => "RETURN QUERY",
-        Statement::StmtRaise(_) => "RAISE",
-        Statement::StmtAssert(_) => "ASSERT",
-        Statement::StmtExecsql(_) => "an SQL statement",
-        Statement::StmtDynexecute(_) => "EXECUTE",
-        Statement::StmtDynfors(_) => "FOR over an EXECUTE statement",
-        Statement::StmtGetdiag(diagnostics) if diagnostics.is_stacked => "GET STACKED DIAGNOSTICS",
-        Statement::StmtGetdiag(_) => "GET DIAGNOSTICS",
-        Statement::StmtOpen(_) => "OPEN",
-        Statement::StmtFetch(fetch) if fetch.is_move => "MOVE",
-        Statement::StmtFetch(_) => "FETCH",
-        Statement::StmtClose(_) => "CLOSE",
-        Statement::StmtPerform(_) => "PERFORM",
-        Statement::StmtCall(call) if call.is_call => "CALL",
-        Statement::StmtCall(_) => "DO",
-        Statement::StmtCommit(_) => "COMMIT",
-        Statement::StmtRollback(_) => "ROLLBACK",
+        StatementNode::StmtBlock(_) => "a nested block",
+        StatementNode::StmtAssign(_) => "an assignment",
+        StatementNode::StmtIf(_) => "IF",
+        StatementNode::StmtCase(_) => "CASE",
+        StatementNode::StmtLoop(_) => "LOOP",
+        StatementNode::StmtWhile(_) => "WHILE",
+        StatementNode::StmtFori(_) => "FOR with an integer loop variable",
+        StatementNode::StmtFors(_) => "FOR over SELECT rows",
+        StatementNode::StmtForc(_) => "FOR over a cursor",
+        StatementNode::StmtForeachA(_) => "FOREACH over an array",
+        StatementNode::StmtExit(exit) if exit.is_exit => "EXIT",
+        StatementNode::StmtExit(_) => "CONTINUE",
+        StatementNode::StmtReturn(_) => "RETURN",
+        StatementNode::StmtReturnNext(_) => "RETURN NEXT",
+        StatementNode::StmtReturnQuery(_) => "RETURN QUERY",
+        StatementNode::StmtRaise(_) => "RAISE",
+        StatementNode::StmtAssert(_) => "ASSERT",
+        StatementNode::StmtExecsql(_) => "an SQL statement",
+        StatementNode::StmtDynexecute(_) => "EXECUTE",
+        StatementNode::StmtDynfors(_) => "FOR over an EXECUTE statement",
+        StatementNode::StmtGetdiag(diagnostics) if diagnostics.is_stacked => {
+            "GET STACKED DIAGNOSTICS"
+        }
+        StatementNode::StmtGetdiag(_) => "GET DIAGNOSTICS",
+        StatementNode::StmtOpen(_) => "OPEN",
+        StatementNode::StmtFetch(fetch) if fetch.is_move => "MOVE",
+        StatementNode::StmtFetch(_) => "FETCH",
+        StatementNode::StmtClose(_) => "CLOSE",
+        StatementNode::StmtPerform(_) => "PERFORM",
+        StatementNode::StmtCall(call) if call.is_call => "CALL",
+        StatementNode::StmtCall(_) => "DO",
+        StatementNode::StmtCommit(_) => "COMMIT",
+        StatementNode::StmtRollback(_) => "ROLLBACK",
+    }
+}
+
+/// The expressions of the body of a trigger function. The fields of an
+/// [Expression] are private, so that the frontend gives the builder of the
+/// body only an expression that [Expression::checked] checked.
+mod expression {
+    use turso_core::ast::{self, TriggerEvent};
+    use turso_core::schema::{BTreeTable, Trigger};
+    use turso_core::Result;
+    use turso_pg_parser::translator::FunctionVolatility;
+
+    use super::{field_of, no_field, Row, RowField};
+    use crate::error::not_supported;
+
+    /// An expression of the body of a trigger function, such as the value of
+    /// an assignment.
+    #[derive(Debug, Clone)]
+    pub(super) struct Expression {
+        /// The expression, in which `NEW.x` and `OLD.x` are qualified names.
+        /// The builder of the body reads them as the columns of the rows of
+        /// the trigger.
+        expr: ast::Expr,
+        /// The fields of NEW and OLD that the expression reads, in the order
+        /// of the text.
+        reads: Vec<RowField>,
+        /// Whether the expression has a subquery.
+        has_subquery: bool,
+    }
+
+    impl Expression {
+        pub(super) fn new(expr: ast::Expr, reads: Vec<RowField>, has_subquery: bool) -> Self {
+            Self {
+                expr,
+                reads,
+                has_subquery,
+            }
+        }
+
+        /// The expression, for the body of `trigger` on `table`, whose
+        /// function has the volatility `volatility`. Core compiles the body
+        /// when it prepares a statement that fires the trigger, and the
+        /// expression is checked then. PostgreSQL finds a field that NEW or
+        /// OLD does not have when the expression runs. tursopg finds it when
+        /// it prepares the statement, so that statement fails also when no
+        /// row fires the trigger.
+        pub(super) fn checked(
+            &self,
+            volatility: FunctionVolatility,
+            trigger: &Trigger,
+            table: &BTreeTable,
+        ) -> Result<ast::Expr> {
+            let reads = self
+                .reads
+                .iter()
+                .map(|read| {
+                    if !read.has_datum {
+                        return Err(no_field(read.row, &read.field));
+                    }
+                    Ok((read.row, field_of(table, read.row, &read.field)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // In PostgreSQL, OLD is a NULL row in an INSERT trigger, and each
+            // of its fields is NULL. The body of an INSERT trigger in core has
+            // no OLD row.
+            if trigger.event == TriggerEvent::Insert
+                && reads.iter().any(|(row, _)| *row == Row::Old)
+            {
+                return Err(not_supported(format!(
+                    "a read of OLD in BEFORE INSERT trigger \"{}\"",
+                    trigger.name
+                )));
+            }
+            // The same for NEW in a DELETE trigger.
+            if trigger.event == TriggerEvent::Delete
+                && reads.iter().any(|(row, _)| *row == Row::New)
+            {
+                return Err(not_supported(format!(
+                    "a read of NEW in BEFORE DELETE trigger \"{}\"",
+                    trigger.name
+                )));
+            }
+            // FIXME(pg-triggers): In PostgreSQL, NEW holds NULL for a stored
+            // generated column in a BEFORE trigger, because the statement
+            // computes the column after its BEFORE triggers. In core, NEW holds
+            // the value that the statement computed before the triggers. NEW
+            // without these values replaces this refusal.
+            if let Some((_, generated)) = reads
+                .iter()
+                .find(|(row, column)| *row == Row::New && column.is_generated())
+            {
+                return Err(not_supported(format!(
+                    "a read of the generated column NEW.{} in trigger \"{}\"",
+                    generated.name, trigger.name
+                )));
+            }
+            // FIXME(pg-snapshot): A function that is not VOLATILE reads the
+            // tables as the statement that fires the trigger found them, and
+            // does not see the rows that the statement wrote before. A subquery
+            // in core reads these rows. A subquery that reads the snapshot of
+            // the statement replaces this refusal.
+            let volatility = match volatility {
+                FunctionVolatility::Volatile => None,
+                FunctionVolatility::Stable => Some("STABLE"),
+                FunctionVolatility::Immutable => Some("IMMUTABLE"),
+            };
+            if let Some(volatility) = volatility.filter(|_| self.has_subquery) {
+                return Err(not_supported(format!(
+                    "a subquery in trigger \"{}\", whose function is {volatility},",
+                    trigger.name
+                )));
+            }
+            Ok(self.expr.clone())
+        }
     }
 }

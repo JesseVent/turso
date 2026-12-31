@@ -66,7 +66,7 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(stmt, sql, &options).map(Some);
+        return check_plpgsql_function(stmt, sql, body, &options).map(Some);
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -100,17 +100,22 @@ pub(crate) fn check_create_function(
 
 /// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
 /// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
-/// the text of the statement, which the PL/pgSQL compiler reads. This
-/// function refuses a body that does not compile, checks the parts of the
-/// statement around the body, and gives the tree of the compiler. The
-/// frontend checks the statements of the body when it defines the function,
-/// and checks with the typer that the function returns trigger.
+/// the text of the statement, which the PL/pgSQL compiler reads, and `body`
+/// is the text of the body in it. This function refuses a body that does not
+/// compile, checks the parts of the statement around the body, and gives the
+/// tree of the compiler. The frontend checks the statements of the body when
+/// it defines the function, and checks with the typer that the function
+/// returns trigger.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
+    body: Option<&str>,
     options: &HashMap<&str, &DefElem>,
 ) -> Result<PLpgSqlFunction, ParseError> {
     let function = crate::plpgsql::compile(sql)?;
+    if let Some(body) = body {
+        crate::plpgsql::refuse_empty_format_before_using(body)?;
+    }
     // The frontend checks the type itself with the typer. This check of the
     // written name comes first, so that the error names what tursopg does not
     // support before the checks of the body.
