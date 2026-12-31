@@ -87,6 +87,131 @@ pub(crate) fn refuse_empty_format_before_using(body: &str) -> Result<(), ParseEr
     Ok(())
 }
 
+/// Refuses a declaration of a PL/pgSQL body that the tree of the PL/pgSQL
+/// compiler does not show whole: ALIAS FOR, a type with a modifier, such as
+/// varchar(3) or char, which is char(1), and COLLATE. The SQL tokens of the
+/// body show them.
+// FIXME(pg-plpgsql-tree): libpg_query makes no variable for ALIAS FOR, and
+// keeps neither the modifier of a type nor the collation of COLLATE. A tree
+// that keeps them replaces this scan.
+pub(crate) fn refuse_lossy_declarations(body: &str) -> Result<(), ParseError> {
+    use pg_query::protobuf::Token;
+    let tokens = pg_query::scan_tokens(body).map_err(crate::parse_error)?;
+    let tokens: Vec<_> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token(), Token::SqlComment | Token::CComment))
+        .collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        if tokens[index].token() != Token::Declare {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        // The declarations of the section end at BEGIN. Each ends with a
+        // semicolon outside parentheses.
+        while index < tokens.len() && tokens[index].token() != Token::BeginP {
+            let start = index;
+            let mut depth = 0;
+            while let Some(token) = tokens.get(index) {
+                match token.token() {
+                    Token::Ascii40 => depth += 1,
+                    Token::Ascii41 => depth -= 1,
+                    Token::Ascii59 if depth == 0 => break,
+                    _ => {}
+                }
+                index += 1;
+            }
+            let declaration: Vec<_> = tokens[start..index]
+                .iter()
+                .map(|token| {
+                    let text = &body[token.start as usize..token.end as usize];
+                    (token.token(), token.start as usize, text)
+                })
+                .collect();
+            refuse_lossy_declaration(body, &declaration)?;
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `declaration`, the tokens of one declaration of `body` with their
+/// starts and their texts, when the tree of the PL/pgSQL compiler does not
+/// show it whole (see [refuse_lossy_declarations]).
+fn refuse_lossy_declaration(
+    body: &str,
+    declaration: &[(pg_query::protobuf::Token, usize, &str)],
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::Token;
+    let word = |index: usize, word: &str| {
+        declaration
+            .get(index)
+            .is_some_and(|(_, _, text)| text.eq_ignore_ascii_case(word))
+    };
+    // The name comes first, then ALIAS, CONSTANT or the type.
+    if word(1, "alias") {
+        return Err(ParseError::not_supported(
+            "ALIAS FOR in a PL/pgSQL function",
+        ));
+    }
+    let start = if word(1, "constant") { 2 } else { 1 };
+    // A cursor has a query, not a type. The frontend refuses it.
+    if declaration
+        .iter()
+        .any(|(token, _, _)| *token == Token::Cursor)
+    {
+        return Ok(());
+    }
+    let end = declaration[start..]
+        .iter()
+        .position(|(token, _, _)| {
+            matches!(
+                token,
+                Token::Collate | Token::Not | Token::Default | Token::ColonEquals | Token::Ascii61
+            )
+        })
+        .map_or(declaration.len(), |position| start + position);
+    if declaration[end..]
+        .first()
+        .is_some_and(|(token, _, _)| *token == Token::Collate)
+    {
+        return Err(ParseError::not_supported(
+            "COLLATE in a declaration in a PL/pgSQL function",
+        ));
+    }
+    let (Some((_, type_start, _)), Some((_, last_start, last))) =
+        (declaration.get(start), declaration.get(end.wrapping_sub(1)))
+    else {
+        return Ok(());
+    };
+    let type_name = &body[*type_start..last_start + last.len()];
+    // The compiler reads a %TYPE type itself.
+    if declaration[start..end]
+        .iter()
+        .any(|(token, _, _)| *token == Token::Ascii37)
+    {
+        return Ok(());
+    }
+    // The SQL parser gives the modifier, such as the 3 of varchar(3) and
+    // the 1 of char.
+    let Ok(parsed) = crate::parse(&format!("SELECT NULL::{type_name}")) else {
+        return Ok(());
+    };
+    let has_modifier = matches!(
+        one_selected_value(&parsed).and_then(|value| value.node.as_ref()),
+        Some(node::Node::TypeCast(cast))
+            if cast.type_name.as_ref().is_some_and(|name| !name.typmods.is_empty())
+    );
+    if has_modifier {
+        return Err(ParseError::not_supported(format!(
+            "a variable of the type {type_name}, which has a type modifier, in a PL/pgSQL \
+             function"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `literal`, the text of a string constant, is an empty string. The
 /// parser reads the constant, also one whose quoted parts on separate lines
 /// join into one string.
@@ -187,7 +312,32 @@ fn parse(expr: &PLpgSqlExpr) -> Result<pg_query::ParseResult, ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::refuse_empty_format_before_using;
+    use super::{refuse_empty_format_before_using, refuse_lossy_declarations};
+
+    #[test]
+    fn a_declaration_that_the_tree_does_not_show_whole_is_refused() {
+        for body in [
+            "DECLARE x varchar(3); BEGIN END",
+            "DECLARE x char; BEGIN END",
+            "DECLARE x CONSTANT numeric(5, 2) := 1; BEGIN END",
+            "DECLARE x interval day; BEGIN END",
+            "DECLARE n ALIAS FOR new; BEGIN END",
+            "DECLARE x text COLLATE \"C\"; BEGIN END",
+            "DECLARE x int; BEGIN DECLARE y bit; BEGIN END; END",
+            "DECLARE x int := length('a;b'); y character(2); BEGIN END",
+        ] {
+            assert!(refuse_lossy_declarations(body).is_err(), "{body}");
+        }
+        for body in [
+            "DECLARE x int := length('abc'); y int[] := ARRAY[1]; BEGIN END",
+            "DECLARE x double precision DEFAULT 1; y text NOT NULL := 'a'; BEGIN END",
+            "DECLARE x timestamp with time zone; y bpchar; z varchar = 'b'; BEGIN END",
+            "DECLARE x t.a%TYPE; c CURSOR FOR SELECT a FROM t(1); BEGIN END",
+            "DECLARE BEGIN NEW.a := length('x'); END",
+        ] {
+            assert!(refuse_lossy_declarations(body).is_ok(), "{body}");
+        }
+    }
 
     #[test]
     fn a_raise_with_an_empty_format_before_using_is_refused() {

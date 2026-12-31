@@ -115,6 +115,7 @@ fn check_plpgsql_function(
     let function = crate::plpgsql::compile(sql)?;
     if let Some(body) = body {
         crate::plpgsql::refuse_empty_format_before_using(body)?;
+        crate::plpgsql::refuse_lossy_declarations(body)?;
     }
     // The frontend checks the type itself with the typer. This check of the
     // written name comes first, so that the error names what tursopg does not
