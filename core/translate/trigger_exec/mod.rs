@@ -265,7 +265,20 @@ fn compile_body(
                     .compile_trigger_body(schema, &key.trigger, &mut builder)
             })
         })?;
-    builder.build()
+    let body = builder.build()?;
+    if resolver
+        .facts()
+        .writes
+        .refuses_triggers_that_change_their_own_work
+        && !matches!(key.trigger.event, TriggerEvent::Insert)
+        && function_call::writes_table(body.subprogram().program(), table)
+    {
+        return Err(crate::LimboError::NotSupported(format!(
+            "an UPDATE or DELETE trigger \"{}\" that writes its own table is not supported",
+            key.trigger.name
+        )));
+    }
+    Ok(body)
 }
 
 /// The index and the definition of the column of `table` that an
@@ -1014,6 +1027,18 @@ fn emit_trigger_call(
         FiringBody::Compiled(body) => body,
         // The call does not run (see FiringBody::BeingCompiled), so it gives
         // no parameter, starts no transaction, and adds no needs.
+        FiringBody::BeingCompiled(_)
+            if resolver
+                .facts()
+                .writes
+                .refuses_triggers_that_change_their_own_work =>
+        {
+            return Err(crate::LimboError::NotSupported(format!(
+                "a trigger \"{}\" that fires itself, directly or through other triggers, is not \
+                 supported",
+                trigger.trigger.name
+            )));
+        }
         FiringBody::BeingCompiled(being_compiled) => {
             program.emit_insn(Insn::Program {
                 param_registers: Vec::new().into(),

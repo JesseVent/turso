@@ -265,8 +265,8 @@ Because of this, some things that PostgreSQL accepts are errors with
 SQLSTATE `0A000`:
 
 - A language other than `sql` and `plpgsql`, and a body written with
-  `RETURN` or `BEGIN ATOMIC`. In `plpgsql`, only trigger functions are
-  supported (see the next section).
+  `RETURN` or `BEGIN ATOMIC`. The next sections describe functions in
+  `plpgsql`.
 - A body that is not one `SELECT` of one expression: one with `FROM`,
   several statements, or `INSERT`, `UPDATE` or `DELETE`.
 - A subquery in the body, such as `SELECT (SELECT max(id) FROM t)`. A body
@@ -381,6 +381,67 @@ caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
 
+### `CREATE FUNCTION ... LANGUAGE plpgsql` — define a function that a statement calls
+
+```sql
+CREATE [ OR REPLACE ] FUNCTION name ( [ [ argname ] argtype [, ...] ] )
+    RETURNS rettype
+    LANGUAGE plpgsql
+    [ IMMUTABLE | STABLE | VOLATILE ] [ STRICT ] [ SECURITY DEFINER ]
+    [ SET search_path = schema [, ...] ]
+    AS $$ ... $$
+```
+
+Defines a function in PL/pgSQL that returns one value, or `void`. Each call
+runs the body inside the statement that calls the function:
+
+```sql
+CREATE FUNCTION take(p_id int, n int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+  left_over int;
+BEGIN
+  UPDATE item SET stock = stock - n WHERE id = p_id RETURNING stock INTO left_over;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no item %', p_id;
+  END IF;
+  RETURN left_over;
+END $$;
+SELECT take(1, 2);
+```
+
+The body has the statements of a trigger function (see the next section),
+except those that need a trigger, and `RETURN value`. The parameters are
+variables, which the body also reads as `$1` and `name.argname`.
+
+A body can run `SELECT ... INTO`, `PERFORM`, `INSERT`, `UPDATE` and `DELETE`,
+also with `RETURNING ... INTO`, and reads `FOUND` after them. A name in a
+query is a column first. When it is also a variable, the statement fails with
+`42702`, as in PostgreSQL. An error in the body undoes the writes of the whole
+statement.
+
+With `SECURITY DEFINER`, the body runs with the privileges and the row-level
+security of the owner of the function. Its arguments are computed as the
+caller. With `SET search_path`, the body finds names on that path.
+
+tursopg compiles the body when it prepares the statement that calls the
+function. An error of a name in the body, such as `42703`, comes then, also
+when the call does not run.
+
+These are errors with SQLSTATE `0A000`:
+
+- A parameter with a `DEFAULT`, `OUT`, `INOUT` and `VARIADIC` parameters,
+  `RETURNS TABLE`, `RETURNS SETOF`, and a parameter or a result of a row type
+  or a polymorphic type.
+- A call in `FROM`, in a `CHECK` constraint, in a `DEFAULT`, in an index and in
+  a generated column.
+- A function that calls itself.
+- A call of a function that writes a table that the statement also reads or
+  writes, and of a `STABLE` or `IMMUTABLE` function that reads a table, in a
+  statement that writes one. PostgreSQL gives the statement and the function
+  the rows as they were when the statement started.
+- `SET` of another parameter, and a change of `role` or `search_path` in a
+  body with `set_config`.
+
 ### `CREATE FUNCTION ... LANGUAGE plpgsql` — define a trigger function
 
 ```sql
@@ -397,8 +458,9 @@ compiler, such as `42601` for a syntax error. With `check_function_bodies`
 off, PostgreSQL does not compile the body and accepts the function. tursopg
 needs the compiled body, so it compiles the body also then.
 
-The body can assign to columns of `NEW`, run `IF` and `CASE`, raise an error
-with `RAISE EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs
+The body can assign to columns of `NEW`, run `IF` and `CASE`, run queries and
+writes as a function that a statement calls does, raise an error with `RAISE
+EXCEPTION`, and return `NEW`, `OLD` or `NULL`, and a trigger runs
 it (see `CREATE TRIGGER`):
 
 ```sql
@@ -520,11 +582,14 @@ a call that does not run.
 
 These are errors with SQLSTATE `0A000`:
 
-- A function in `plpgsql` that does not return `trigger`, and
-  `RETURNS SETOF trigger`.
+- `RETURNS SETOF trigger`.
 - An `EXCEPTION` section, and each statement other than a block, an
-  assignment, `IF`, `CASE`, `RAISE EXCEPTION`, `RETURN NEW`, `RETURN OLD`
-  and `RETURN NULL`.
+  assignment, `IF`, `CASE`, `RAISE EXCEPTION`, `SELECT INTO`, `PERFORM`,
+  `INSERT`, `UPDATE`, `DELETE`, `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- A trigger that fires itself, directly or through other triggers, and an
+  `UPDATE` or `DELETE` trigger that writes its own table. PostgreSQL fires the
+  trigger again, and fails with `27000` when the trigger changed the row of
+  the statement.
 - A declaration that libpg_query does not keep whole: `ALIAS FOR`, a type
   with a modifier, such as `varchar(3)`, `numeric(5,2)` or `char`, which is
   `char(1)`, and `COLLATE`. Also a variable of `record` or of a type that
@@ -539,15 +604,9 @@ These are errors with SQLSTATE `0A000`:
   `RAISE`, and a `RAISE` whose format is `''`.
 - An assignment to `OLD`, to the whole row `NEW`, to an element of an
   array, such as `TG_ARGV[0]`, or to a field of a field.
-- A variable in a query, such as `EXISTS (SELECT 1 FROM log WHERE op =
-  TG_OP)`, where a column of a table of the query can have the same name.
 - A value of an assignment, a condition of an `IF` or a `CASE`, a selector
   or a value of a `CASE`, or a parameter or an option of a `RAISE`, that
-  reads a variable that the expression cannot read, such as `FOUND`, a
-  variable of a block that ended, or a variable declared after the default
-  that reads it, that reads the whole row `NEW` or
-  `OLD`, a system column or a parameter, or that is a query with `FROM` or
-  another clause, such as `NEW.b := v FROM t`. Also a query in the value
+  reads the whole row `NEW` or `OLD`, a system column or a parameter. Also a query in the value
   that names a table or an alias `new` or `old` in any case, a qualifier
   that differs from `new` or `old` only in case, such as `"NEW".a`, and a
   query in the value with `ORDER BY`, `GROUP BY` or `DISTINCT ON` whose

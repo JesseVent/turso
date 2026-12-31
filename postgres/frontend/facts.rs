@@ -88,6 +88,9 @@ pub(super) const POSTGRES_FACTS: DialectFacts = DialectFacts {
         // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
         // quoted name, as PostgreSQL does, makes this order the same.
         fires_triggers_in_name_order: true,
+        // FIXME(pg-triggers): PostgreSQL runs such a trigger. A trigger that fires while it runs,
+        // and row versions that say which command changed a row, replace this refusal.
+        refuses_triggers_that_change_their_own_work: true,
     },
     schema: SchemaFacts {
         supports_namespaces: true,

@@ -225,6 +225,12 @@ pub struct WriteFacts {
     /// names. Example: after `CREATE TRIGGER a` and `CREATE TRIGGER b` on one table, PostgreSQL
     /// runs `a` first. SQLite runs the newest trigger first, so `b`.
     pub fires_triggers_in_name_order: bool,
+
+    /// Whether a trigger fires again while its body runs, and whether a statement fails when a
+    /// trigger changed the row that it works on. Example: in PostgreSQL, a BEFORE UPDATE trigger
+    /// that updates its own row fires itself, and then the outer UPDATE fails. Core does neither,
+    /// so it refuses such a trigger. In SQLite, a trigger does not fire while it runs.
+    pub refuses_triggers_that_change_their_own_work: bool,
 }
 
 /// What a database contains, and how its schema is loaded.
@@ -317,6 +323,7 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         converts_values_before_not_null: false,
         constraint_errors_show_values: false,
         fires_triggers_in_name_order: false,
+        refuses_triggers_that_change_their_own_work: false,
     },
     schema: SchemaFacts {
         supports_namespaces: false,

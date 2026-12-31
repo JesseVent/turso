@@ -307,7 +307,6 @@ expect {
 }
 
 # The value of an assignment is a query: NULL when it gives no row.
-@compat-gap "syntax:plpgsql-assignment"
 test assignment-of-query {
     CREATE TABLE names (k int, v text);
     INSERT INTO names VALUES (1, 'one');
@@ -320,10 +319,6 @@ test assignment-of-query {
 expect {
     1|one
     2|none
-}
-@sqlstate 0A000
-expect @tursopg error {
-    an assignment whose value is a query with FROM or another clause in a PL/pgSQL function is not supported
 }
 
 # new.a can be the column of the table named new or the field of NEW.
@@ -1334,7 +1329,6 @@ expect error {
 }
 
 # The condition is a query with FROM, which gives NULL without a row.
-@compat-gap "syntax:plpgsql-if"
 test if-condition-with-from {
     CREATE TABLE t (a int, b text);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a > 0 FROM t WHERE false THEN NEW.b := 'then'; ELSE NEW.b := 'else'; END IF; RETURN NEW; END $$;
@@ -1344,10 +1338,6 @@ test if-condition-with-from {
 }
 expect {
     1|else
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a condition that is a query with FROM or another clause in a PL/pgSQL function is not supported
 }
 
 # In PostgreSQL, NEW is NULL in a DELETE trigger, and so is each of its
@@ -1503,7 +1493,6 @@ expect error {
 
 # In a query, a name can be a TG_ variable or a column of a table of the
 # query. tursopg refuses a TG_ variable in a query.
-@compat-gap "syntax:plpgsql-trigger-variables"
 test trigger-variable-in-query {
     CREATE TABLE log (op text);
     INSERT INTO log VALUES ('INSERT');
@@ -1515,10 +1504,6 @@ test trigger-variable-in-query {
 }
 expect {
     1|t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a variable in a query in a PL/pgSQL function is not supported
 }
 
 # CASE
@@ -2224,7 +2209,6 @@ expect @tursopg error {
 
 # In a query, a name can be a variable or a column of a table of the query.
 # PostgreSQL fails with 42702 when it is both.
-@compat-gap "syntax:plpgsql-declare"
 test variable-in-query {
     CREATE TABLE t (a int, s text);
     INSERT INTO t VALUES (1, 'x');
@@ -2237,14 +2221,9 @@ expect {
     1|x
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a variable in a query in a PL/pgSQL function is not supported
-}
 
 # PostgreSQL finds the variable of a default only among the variables
 # before it, and fails when the default runs. tursopg refuses the function.
-@compat-gap "syntax:plpgsql-declare"
 test default-reads-later-variable {
     CREATE TABLE t (a int, s text);
     CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE y int := x * 2; x int := 5; BEGIN NEW.s := y; RETURN NEW; END $$;
@@ -2255,12 +2234,7 @@ test default-reads-later-variable {
 expect error {
     column "x" does not exist
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a read of the variable x in a PL/pgSQL function is not supported
-}
 
-@compat-gap "syntax:plpgsql-declare"
 test variable-after-its-block {
     CREATE TABLE t (a int, s text);
     CREATE FUNCTION set_s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DECLARE y int := 5; BEGIN NULL; END; NEW.s := y; RETURN NEW; END $$;
@@ -2270,10 +2244,6 @@ test variable-after-its-block {
 @sqlstate 42703
 expect error {
     column "y" does not exist
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a read of the variable y in a PL/pgSQL function is not supported
 }
 
 # A dotted name such as new.a and RETURN NEW still read the row NEW when a
@@ -2370,7 +2340,6 @@ expect error {
 # SELECT INTO, PERFORM and FOUND
 
 # SELECT INTO without a row sets the target to NULL.
-@compat-gap "syntax:plpgsql-select-into"
 test select-into-variable {
     CREATE TABLE rates (currency text, rate numeric);
     INSERT INTO rates VALUES ('EUR', 2), ('USD', 1);
@@ -2393,11 +2362,7 @@ expect {
     10|GBP|
     10|USD|10
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-select-into"
 test select-into-new-column-and-found {
     CREATE TABLE prices (item text, price int);
     INSERT INTO prices VALUES ('a', 1);
@@ -2417,11 +2382,7 @@ expect {
     a|1|t
     b||f
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-select-into"
 test select-into-strict-without-row {
     CREATE TABLE prices (item text, price int);
     INSERT INTO prices VALUES ('a', 1);
@@ -2440,11 +2401,7 @@ test select-into-strict-without-row {
 expect error {
     query returned no rows
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-select-into"
 test select-into-strict-with-two-rows {
     CREATE TABLE prices (item text, price int);
     INSERT INTO prices VALUES ('b', 2), ('b', 3);
@@ -2462,11 +2419,7 @@ test select-into-strict-with-two-rows {
 expect error {
     query returned more than one row
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-perform"
 test perform-and-found {
     CREATE TABLE allowed (item text);
     INSERT INTO allowed VALUES ('a');
@@ -2487,13 +2440,9 @@ test perform-and-found {
 expect {
     a
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # SQL statements
 
-@compat-gap "syntax:plpgsql-sql-statement"
 test insert-in-before-trigger {
     CREATE TABLE t (a int);
     CREATE TABLE log (msg text);
@@ -2506,11 +2455,7 @@ expect {
     before 1
     before 2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-sql-statement"
 test before-trigger-sees-earlier-rows-of-the-statement {
     CREATE TABLE t (a int);
     CREATE TABLE seen (n bigint);
@@ -2523,9 +2468,6 @@ expect {
     0
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "syntax:plpgsql-sql-statement"

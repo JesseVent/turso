@@ -73,17 +73,12 @@ expect @tursopg error {
 
 # Languages
 
-@compat-gap "syntax:create-function"
 test plpgsql-function {
     CREATE FUNCTION one() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;
     SELECT one();
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a PL/pgSQL function that does not return trigger is not supported
 }
 
 @compat-gap "syntax:create-function"

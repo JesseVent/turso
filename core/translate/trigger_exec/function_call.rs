@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use crate::ast;
 use crate::namespace::NamespaceRef;
+use crate::schema::BTreeTable;
 use crate::security::permission::RelationPermissions;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
@@ -241,6 +242,13 @@ pub(in crate::translate) fn check_function_calls(
         ))),
         None => Ok(()),
     }
+}
+
+/// Whether `program` writes `table`, itself or in a program that it runs.
+pub(super) fn writes_table(program: &PreparedProgram, table: &BTreeTable) -> bool {
+    let mut tables = BTreeSet::new();
+    add_written_tables(program, &mut tables);
+    tables.contains(table.name.as_str())
 }
 
 /// Adds to `tables` the tables that `program` writes, also in the programs

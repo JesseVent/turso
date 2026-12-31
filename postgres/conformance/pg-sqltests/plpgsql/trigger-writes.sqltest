@@ -1,0 +1,115 @@
+# Writes in trigger functions in PL/pgSQL that change what the firing
+# statement works on.
+#
+# PostgreSQL fires a trigger again while it runs. tursopg does not, so it
+# refuses a trigger that can fire itself.
+
+@database :memory:
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test insert-into-the-table-of-the-trigger {
+    CREATE TABLE t (id int, n int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.n > 0 THEN
+            INSERT INTO t VALUES (NEW.id + 10, NEW.n - 1);
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1, 2);
+    SELECT id, n FROM t ORDER BY id;
+}
+expect {
+    1|2
+    11|1
+    21|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test two-triggers-that-fire-each-other {
+    CREATE TABLE a (n int);
+    CREATE TABLE b (n int);
+    CREATE FUNCTION to_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO b VALUES (NEW.n - 1); END IF; RETURN NEW; END $$;
+    CREATE FUNCTION to_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO a VALUES (NEW.n - 1); END IF; RETURN NEW; END $$;
+    CREATE TRIGGER ta BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION to_b();
+    CREATE TRIGGER tb BEFORE INSERT ON b FOR EACH ROW EXECUTE FUNCTION to_a();
+    INSERT INTO a VALUES (3);
+    SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+}
+expect {
+    2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test delete-trigger-updates-its-own-row {
+    CREATE TABLE t (id int, n int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET n = 9 WHERE id = OLD.id; RETURN OLD; END $$;
+    CREATE TRIGGER tr BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    DELETE FROM t;
+}
+@sqlstate 27000
+expect error {
+    tuple to be deleted was already modified by an operation triggered by the current command
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test update-trigger-deletes-its-own-row-through-a-function {
+    CREATE TABLE t (id int, n int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION del(p int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM t WHERE id = p; END $$;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM del(OLD.id); RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    UPDATE t SET n = 2;
+}
+@sqlstate 27000
+expect error {
+    tuple to be updated was already modified by an operation triggered by the current command
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# An INSERT trigger can change the other rows of its table.
+test insert-trigger-updates-other-rows {
+    CREATE TABLE version (id int, is_current boolean);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        UPDATE version SET is_current = false WHERE is_current;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON version FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO version VALUES (1, true), (2, true);
+    INSERT INTO version VALUES (3, true);
+    SELECT id, is_current FROM version ORDER BY id;
+}
+expect {
+    1|f
+    2|f
+    3|t
+}
+
+test trigger-writes-another-table-with-a-trigger {
+    CREATE TABLE a (n int);
+    CREATE TABLE b (n int);
+    CREATE FUNCTION to_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO b VALUES (NEW.n); RETURN NEW; END $$;
+    CREATE FUNCTION twice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := NEW.n * 2; RETURN NEW; END $$;
+    CREATE TRIGGER ta BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION to_b();
+    CREATE TRIGGER tb BEFORE INSERT ON b FOR EACH ROW EXECUTE FUNCTION twice();
+    INSERT INTO a VALUES (1), (2);
+    SELECT a.n, b.n FROM a JOIN b ON b.n = a.n * 2 ORDER BY 1;
+}
+expect {
+    1|2
+    2|4
+}
