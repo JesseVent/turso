@@ -1,0 +1,366 @@
+# Queries in functions in PL/pgSQL that a statement calls: variables in a
+# query, SELECT INTO, PERFORM and FOUND.
+
+@database :memory:
+
+setup people {
+    CREATE TABLE person (id int PRIMARY KEY, name text, age int);
+    INSERT INTO person VALUES (1, 'ann', 30), (2, 'bob', 20), (3, 'cat', NULL);
+}
+
+@setup people
+test parameter-in-a-query {
+    CREATE FUNCTION name_of(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        RETURN (SELECT name FROM person WHERE id = p_id);
+    END $$;
+    SELECT name_of(2), name_of(9) IS NULL;
+    SELECT id, name_of(id) FROM person ORDER BY id DESC;
+}
+expect {
+    bob|t
+    3|cat
+    2|bob
+    1|ann
+}
+
+@setup people
+test parameter-by-number-in-a-query {
+    CREATE FUNCTION name_of(int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT name FROM person WHERE id = $1); END $$;
+    SELECT name_of(1);
+}
+expect {
+    ann
+}
+
+# A name that is a column of the query and a variable is an error, and a
+# qualifier says which one it is.
+@setup people
+test name-is-a-column-and-a-variable {
+    CREATE FUNCTION f(id int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT name FROM person WHERE id = 2); END $$;
+    SELECT f(1);
+}
+@sqlstate 42702
+expect error {
+    column reference "id" is ambiguous
+}
+
+@setup people
+test qualifier-names-the-column-or-the-variable {
+    CREATE FUNCTION f(id int) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        RETURN (SELECT p.name FROM person p WHERE p.id = f.id);
+    END $$;
+    SELECT f(3);
+}
+expect {
+    cat
+}
+
+@setup people
+test variable-in-each-clause {
+    CREATE FUNCTION f(least_age int, how_many int, suffix text) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        RETURN (
+            SELECT string_agg(x.label, ',')
+            FROM (
+                SELECT p.name || suffix AS label
+                FROM person p JOIN person q ON q.id = p.id AND q.age >= least_age
+                GROUP BY p.name
+                HAVING count(*) < how_many
+                ORDER BY p.name || suffix DESC
+                LIMIT how_many
+            ) x
+        );
+    END $$;
+    SELECT f(10, 2, '!'), f(25, 2, '?');
+}
+expect {
+    bob!,ann!|ann?
+}
+
+# ORDER BY finds the name of a result column before a variable.
+@setup people
+test order-by-an-output-name {
+    CREATE FUNCTION f(label text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        found_name text;
+    BEGIN
+        SELECT p.name AS label INTO found_name FROM person p ORDER BY label DESC LIMIT 1;
+        RETURN found_name || label;
+    END $$;
+    SELECT f('?');
+}
+expect {
+    cat?
+}
+
+@setup people
+test select-into-variables {
+    CREATE FUNCTION describe(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v_name text;
+        v_age int;
+    BEGIN
+        SELECT name, age INTO v_name, v_age FROM person WHERE id = p_id;
+        RETURN coalesce(v_name, 'nobody') || ' ' || coalesce(v_age, 0);
+    END $$;
+    SELECT describe(1), describe(3), describe(4);
+}
+expect {
+    ann 30|cat 0|nobody 0
+}
+
+# No row sets each variable to NULL, also one that has a value.
+@setup people
+test select-into-without-a-row {
+    CREATE FUNCTION f(p_id int) RETURNS boolean LANGUAGE plpgsql AS $$
+    DECLARE
+        v text := 'before';
+    BEGIN
+        SELECT name INTO v FROM person WHERE id = p_id;
+        RETURN v IS NULL;
+    END $$;
+    SELECT f(1), f(7);
+}
+expect {
+    f|t
+}
+
+# Without STRICT, the first row counts.
+@setup people
+test select-into-with-several-rows {
+    CREATE FUNCTION youngest() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text;
+    BEGIN
+        SELECT name INTO v FROM person WHERE age > 0 ORDER BY age;
+        RETURN v;
+    END $$;
+    SELECT youngest();
+}
+expect {
+    bob
+}
+
+@setup people
+test select-into-strict {
+    CREATE FUNCTION f(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text;
+    BEGIN
+        SELECT name INTO STRICT v FROM person WHERE id = p_id;
+        RETURN v;
+    END $$;
+    SELECT f(1);
+    SELECT f(7);
+}
+@sqlstate P0002
+expect error {
+    query returned no rows
+}
+
+@setup people
+test select-into-strict-with-several-rows {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text;
+    BEGIN
+        SELECT name INTO STRICT v FROM person;
+        RETURN v;
+    END $$;
+    SELECT f();
+}
+@sqlstate P0003
+expect error {
+    query returned more than one row
+}
+
+# The values are converted as an assignment does.
+test select-into-converts {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        n int;
+        t text;
+    BEGIN
+        SELECT 2.6, 5 INTO n, t;
+        RETURN n || t;
+    END $$;
+    SELECT f();
+}
+expect {
+    35
+}
+
+# A query with fewer columns than variables gives NULL to the others, and
+# more columns than variables are left out.
+test select-into-with-another-number-of-columns {
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        a int := 1;
+        b int := 2;
+    BEGIN
+        SELECT 7 INTO a, b;
+        IF b IS NOT NULL THEN
+            RETURN 'b has a value';
+        END IF;
+        SELECT 8, 9 INTO b;
+        RETURN a || ' ' || b;
+    END $$;
+    SELECT f();
+}
+expect {
+    7 8
+}
+
+@setup people
+test found {
+    CREATE FUNCTION f(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        v text;
+        before boolean := FOUND;
+    BEGIN
+        SELECT name INTO v FROM person WHERE id = p_id;
+        IF NOT FOUND THEN
+            RETURN 'missing ' || before;
+        END IF;
+        RETURN v;
+    END $$;
+    SELECT f(2), f(8);
+}
+expect {
+    bob|missing false
+}
+
+@setup people
+test perform {
+    CREATE FUNCTION f(p_id int) RETURNS boolean LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM 1 FROM person WHERE id = p_id;
+        RETURN FOUND;
+    END $$;
+    SELECT f(2), f(8);
+}
+expect {
+    t|f
+}
+
+# PERFORM computes each row of its query.
+@setup people
+test perform-calls-a-function {
+    CREATE FUNCTION check_age(n int) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        IF n < 25 THEN
+            RAISE EXCEPTION 'too young: %', n;
+        END IF;
+    END $$;
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM check_age(40);
+        PERFORM check_age(age) FROM person ORDER BY id;
+        RETURN 'all fine';
+    END $$;
+    SELECT f();
+}
+@sqlstate P0001
+expect error {
+    too young: 20
+}
+
+@setup people
+test exists-in-a-condition {
+    CREATE FUNCTION f(p_name text) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM person WHERE name = p_name) THEN
+            RETURN 'here';
+        END IF;
+        RETURN 'not here';
+    END $$;
+    SELECT f('bob'), f('dan');
+}
+expect {
+    here|not here
+}
+
+@setup people
+test assignment-from-a-query {
+    CREATE FUNCTION f(lowest int) RETURNS bigint LANGUAGE plpgsql AS $$
+    DECLARE
+        n bigint;
+        m int;
+    BEGIN
+        n := (SELECT count(*) FROM person WHERE age >= lowest);
+        m := max(age) FROM person;
+        RETURN n * 1000 + m;
+    END $$;
+    SELECT f(25);
+}
+expect {
+    1030
+}
+
+@setup people
+test return-of-a-query {
+    CREATE FUNCTION f(p int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN name FROM person WHERE id = p; END $$;
+    SELECT f(3), f(5) IS NULL;
+}
+expect {
+    cat|t
+}
+
+@setup people
+test with-query {
+    CREATE FUNCTION f(lowest int) RETURNS bigint LANGUAGE plpgsql AS $$
+    DECLARE
+        n bigint;
+    BEGIN
+        WITH old AS (SELECT * FROM person WHERE age >= lowest)
+        SELECT count(*) INTO n FROM old;
+        RETURN n;
+    END $$;
+    SELECT f(25), f(5);
+}
+expect {
+    1|2
+}
+
+# The usual body of a Supabase policy helper.
+test definer-helper-of-a-policy {
+    CREATE ROLE cq_app;
+    CREATE TABLE membership (team int, member text);
+    CREATE TABLE doc (team int, title text);
+    INSERT INTO membership VALUES (1, 'cq_app'), (2, 'someone');
+    INSERT INTO doc VALUES (1, 'ours'), (2, 'theirs');
+    CREATE FUNCTION is_member(p_team int) RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+    BEGIN
+        RETURN EXISTS (SELECT 1 FROM membership m WHERE m.team = p_team AND m.member = current_setting('role'));
+    END $$;
+    ALTER TABLE doc ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON doc USING (is_member(team));
+    GRANT SELECT ON doc TO cq_app;
+    SET ROLE cq_app;
+    SELECT title FROM doc;
+}
+expect {
+    ours
+}
+
+# A trigger function reads its variables in a query too.
+@setup people
+test variable-in-a-query-of-a-trigger-function {
+    CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        wanted int := NEW.age;
+        other text;
+    BEGIN
+        SELECT p.name INTO other FROM person p WHERE p.age = wanted ORDER BY p.id LIMIT 1;
+        NEW.name := NEW.name || ' like ' || other;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON person FOR EACH ROW EXECUTE FUNCTION fill();
+    INSERT INTO person VALUES (4, 'dan', 20);
+    SELECT name FROM person WHERE id = 4;
+}
+expect {
+    dan like bob
+}
