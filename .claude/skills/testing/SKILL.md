@@ -23,11 +23,14 @@ Extend an existing test file before creating a new one.
 make test                                   # TCL, sqlite3 compat, extensions, MVCC
 make test-single TEST=select.test           # one TCL test
 make -C sqlite/conformance run-rust ARGS='--snapshot-filter __never__'   # .sqltest runner
+make -C sqlite/conformance run-rust ARGS="--filter 'cte-union'"          # one .sqltest test by name; * matches any text
 cargo test                                  # Rust unit and integration tests
 cargo test -p core_tester --test leak_tests # per-database memory leak check (separate binary with a counting allocator)
 ```
 
 `make` sets `RUST_LOG=off`.
+
+A `--filter` that matches no test also ends with "All tests passed". Look for `1 passed`.
 
 ## Writing a .sqltest
 
