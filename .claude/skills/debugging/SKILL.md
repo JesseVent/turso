@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: How to debug tursodb using bytecode comparison, logging, ThreadSanitizer, deterministic simulation, stack usage scripts, and corruption analysis tools
+description: "How to find the cause of a wrong result, crash, hang, race or corrupt file in tursodb. Use when Turso and SQLite give different results for a query (start by comparing bytecode with EXPLAIN), when a file is reported malformed, or for a data race or stack overflow. Covers bytecode comparison, logging, ThreadSanitizer, deterministic simulation, stack usage scripts and corruption analysis tools."
 ---
 # Debugging Guide
 

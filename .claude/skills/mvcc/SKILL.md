@@ -1,6 +1,6 @@
 ---
 name: mvcc
-description: MVCC journal mode - snapshot isolation, row versions, logical log, checkpoint and GC settings, how to test
+description: "MVCC journal mode (PRAGMA journal_mode = 'mvcc') and BEGIN CONCURRENT - snapshot isolation, row versions, write-write conflicts, logical log (.db-log), recovery, checkpoint and GC settings, how to test. Use for any task about concurrent transactions, conflicts between writers, what a transaction can see, or a file under core/mvcc."
 ---
 # MVCC
 

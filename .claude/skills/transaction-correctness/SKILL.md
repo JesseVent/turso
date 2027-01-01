@@ -1,6 +1,6 @@
 ---
 name: transaction-correctness
-description: How WAL mechanics, checkpointing, concurrency rules, recovery work in tursodb
+description: "Rules that keep commits durable and readers consistent in WAL mode - fsync order, frames and read marks, locks, checkpoint, rollback, crash recovery. Use before you change or judge anything about commit, rollback, checkpoint, sync or fsync settings, locks, SQLITE_BUSY, or what is on disk after a crash."
 ---
 # Transaction correctness
 

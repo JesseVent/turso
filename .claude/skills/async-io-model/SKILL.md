@@ -1,6 +1,6 @@
 ---
 name: async-io-model
-description: Use when writing or changing code that returns IOResult or keeps I/O state across yields - state machines, re-entrancy, CompletionGroup
+description: "How turso waits for I/O without async/await, and the bug it causes most - code above a wait runs a second time on resume. Use before you write, change or review any code that reads or writes pages or files in core/storage, core/vdbe, core/mvcc or core/io, or that contains return_if_io!, io_yield_one!, IOResult or a state enum. Use it too when a counter, list or page is changed twice, when a call blocks the thread, or to run several reads at once."
 ---
 # Async I/O model
 
