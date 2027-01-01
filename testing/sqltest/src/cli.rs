@@ -455,7 +455,7 @@ async fn run_tests(
         .with_mvcc(mvcc)
         .with_snapshot_update_mode(snapshot_mode)
         .with_fail_fast(fail_fast);
-    if let Some(f) = filter {
+    if let Some(f) = filter.clone() {
         config = config.with_filter(f);
     }
     if let Some(f) = snapshot_filter {
@@ -617,8 +617,15 @@ async fn run_tests(
         }
     };
 
-    // Write summary
     let summary = summarize(start, &results);
+    if let Some(filter) = filter.filter(|_| summary.total == 0) {
+        eprintln!(
+            "Error: no test matches --filter '{filter}', so nothing ran. The filter is a glob on the test name, for example 'select-*'."
+        );
+        return ExitCode::from(1);
+    }
+
+    // Write summary
     output.write_summary(&summary);
     output.flush();
 
