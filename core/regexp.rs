@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn regexp_rejects_wrong_arity() {
-        // argc == 1 used to be admitted and then index args[1], aborting.
+        // With argc == 1 there is no args[1] to read.
         for argc in [0usize, 1, 3] {
             let args: Vec<Value> = (0..argc).map(|_| text("a")).collect();
             let result = call(&args);

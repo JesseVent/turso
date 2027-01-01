@@ -150,9 +150,8 @@ fn classify_schema_entries(
                 // foo` → `__turso_internal_seq_foo`) DO need creation
                 // replay — that backing table IS the persistent
                 // representation of the sequence, and nothing else
-                // creates it in the target. Excluding them used to abort
-                // VACUUM with `no such table: "__turso_internal_seq_foo"`
-                // during the copy phase.
+                // creates it in the target. Without them, the copy phase
+                // fails with `no such table: "__turso_internal_seq_foo"`.
                 //
                 // All storage-backed tables get their data copied, including
                 // sqlite_stat1 and other internal storage-backed tables.

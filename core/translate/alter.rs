@@ -3199,10 +3199,9 @@ Here are some helpers related to that: */
 /// `renamed_db_name` is the name of the database whose table is being
 /// renamed (e.g. `"main"` or an attached alias). It's used to make
 /// sure we only rewrite triggers that actually target *this*
-/// database's version of the table — previously we keyed only on the
-/// unqualified table name, which incorrectly rewrote e.g.
-/// `CREATE TEMP TRIGGER ... ON aux.t` during
-/// `ALTER TABLE main.t RENAME TO ...`.
+/// database's version of the table. The unqualified table name is
+/// not enough: `ALTER TABLE main.t RENAME TO ...` must not rewrite
+/// `CREATE TEMP TRIGGER ... ON aux.t`.
 fn rewrite_trigger_sql_for_table_rename(
     dialect: &dyn crate::dialect::Dialect,
     trigger_sql: &str,

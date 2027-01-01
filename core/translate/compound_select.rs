@@ -190,9 +190,9 @@ fn prepare_compound_select<'a>(
     let leftmost_result_columns = left[0].0.result_columns.clone();
 
     // These must also be set because we make the decision to start a transaction based on whether
-    // any tables are actually touched by the query. Previously this only used the rightmost subselect's
-    // table references, but that breaks down with e.g. "SELECT * FROM t UNION VALUES(1)" where VALUES(1)
-    // does not have any table references and we would erroneously not start a transaction.
+    // any tables are actually touched by the query. The rightmost subselect's table references are not
+    // enough: in "SELECT * FROM t UNION VALUES(1)", VALUES(1) does not have any table references, but the
+    // query needs a transaction.
     for (plan, _) in left.iter() {
         program
             .table_references

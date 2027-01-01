@@ -72,8 +72,8 @@ pub struct DatabaseSyncEngineOpts {
     /// remote in multiple HTTP batches, sealing the current batch as soon as it
     /// has accumulated >= `push_operations_threshold` operations *and* the
     /// next batch boundary lines up with a transaction boundary in the local
-    /// CDC log. Splits never happen mid-transaction. `None` preserves the
-    /// previous behaviour of pushing the whole change set in one batch.
+    /// CDC log. Splits never happen mid-transaction. With `None`, the whole
+    /// change set is pushed in one batch.
     pub push_operations_threshold: Option<usize>,
     /// Optional hint, in bytes, to chunk the initial bootstrap download into
     /// multiple `/pull-updates` HTTP requests using the `server_pages_selector`

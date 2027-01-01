@@ -1,0 +1,39 @@
+# Refuses comments that tell how the code used to work, or that point at a line number in a Rust file.
+#
+# A reader sees only the current code, so a comparison with old code does not help. It belongs in the
+# commit message. A line number is wrong after the next edit.
+#
+# This is a list of phrases, so it does not find each such comment. Do not rewrite a comment only to
+# avoid the phrase: remove the history.
+#
+# Tests may say how a bug showed before its fix, so the rule does not check them.
+#
+# An exception needs this line above the comment:
+#   // ast-grep-ignore: comment-describes-current-code
+id: comment-describes-current-code
+language: rust
+severity: error
+message: "Say what the code does now. Put how it worked before in the commit message, and name a function instead of a line number. See scripts/lint/rules/comment-describes-current-code.yml."
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+  - "**/benches/**"
+  - testing/**
+  - tools/**
+  - perf/**
+rule:
+  all:
+    - any:
+        - kind: line_comment
+        - kind: block_comment
+    - any:
+        - regex: (?i)\b(previous|prior|former|original|old) (behaviou?r|implementation)\b
+        - regex: (?i)\b(previously|formerly|originally),? (we|this|it|the code)\b
+        - all:
+            - regex: (?i)\bused to (be|do|call|return|have|panic|crash|fail|abort|hang)\b
+            # "is used to call" says what something is for.
+            - not:
+                regex: (?i)\b(is|are|was|were|be|been|being|not|only|can|also|and|or|then|often|commonly|mostly) used to\b
+        - regex: \b\w+\.rs:\d+

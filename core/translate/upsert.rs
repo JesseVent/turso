@@ -74,6 +74,7 @@ use crate::{
 // The following comment is copied directly from SQLite source and should be used as a guiding light
 // whenever we encounter compatibility bugs related to conflict clause handling:
 
+// ast-grep-ignore: comment-describes-current-code
 /* UNIQUE and PRIMARY KEY constraints should be handled in the following
 ** order:
 **

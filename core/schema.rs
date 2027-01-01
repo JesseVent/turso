@@ -417,11 +417,9 @@ enum MakeFromBtreePhase {
     /// backing table to reconstruct its descriptor (start / inc / min /
     /// max / cycle). These two phases drive that scan via the
     /// `cursor` field on the state, yielding `IOResult::IO` on
-    /// each cursor I/O — the previous implementation called the
-    /// synchronous `populate_sequences(pager)` helper at the EOF of
-    /// `FetchingRecord`, which blocked the pager inside an async state
-    /// machine (and inside whatever vdbe-level state machine was
-    /// driving the schema reparse).
+    /// each cursor I/O. They must not block the pager: an async
+    /// state machine drives them, and a vdbe-level state machine
+    /// can drive the schema reparse.
     PopulatingSequencesRewind,
     PopulatingSequencesFetch,
     /// Reading the rows of the dialect's state tables, one table after the other, between

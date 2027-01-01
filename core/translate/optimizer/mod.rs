@@ -3252,7 +3252,6 @@ fn find_table_access_plan(
     }
 
     // For single-table queries, try to optimize with custom index methods directly.
-    // This is the fast path that preserves the original behavior.
     // Skip when INDEXED BY / NOT INDEXED is specified — those force a specific btree index or table scan.
     let is_single_table = table_references.joined_tables().len() == 1;
     let has_indexed_by_hint = table_references
