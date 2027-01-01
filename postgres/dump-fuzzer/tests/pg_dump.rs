@@ -147,6 +147,8 @@ fn sequence_definition<'a>(dump: &'a str, name: &str) -> &'a str {
         .find(&format!("CREATE SEQUENCE {name}\n"))
         .unwrap_or_else(|| panic!("the dump has no sequence {name}:\n{dump}"));
     let rest = &dump[start..];
+    // pg_dump writes no other `;` in a CREATE SEQUENCE.
+    // ast-grep-ignore: no-hand-split-sql
     &rest[..rest.find(';').unwrap()]
 }
 

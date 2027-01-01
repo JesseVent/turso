@@ -277,6 +277,8 @@ impl<'a> ApplyWriter<'a> {
     // Handle final trailing statement that ends with ';' followed only by ASCII whitespace.
     pub(crate) fn finish(mut self) -> io::Result<()> {
         // Skip if buffer empty or no ';'
+        // Only the last `;` of the dump counts, and only whitespace may follow it.
+        // ast-grep-ignore: no-hand-split-sql
         if let Some(semicolon_pos) = self.buf.iter().rposition(|&b| b == b';') {
             // Are all bytes after ';' ASCII whitespace?
             if self.buf[semicolon_pos + 1..]

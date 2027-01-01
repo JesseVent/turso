@@ -1,0 +1,41 @@
+# Refuses code that looks for `;` to split SQL. A `;` can be in a string, a
+# quoted name, a comment or the body of a trigger, so such code cuts valid
+# statements in two. It was fixed in .clone (8347cb63e), sqlite3_exec (#11262),
+# sqlite3_complete (6f1362987) and the pg_regress runner (f8aed88f5).
+#
+# - To run a script: Connection::prepare_execute_batch.
+# - To find where a SQLite statement ends: turso_parser::complete::CompletionScanner.
+# - For PostgreSQL: the scanner in postgres/scanner.
+#
+# For a `;` that does not end an SQL statement, write a comment that says what
+# the `;` is, and then this line:
+#   // ast-grep-ignore: no-hand-split-sql
+id: no-hand-split-sql
+language: rust
+severity: error
+message: "Do not look for `;` to split SQL. Run a script with Connection::prepare_execute_batch, or find the end of a statement with turso_parser::complete::CompletionScanner (postgres/scanner for PostgreSQL). See scripts/lint/rules/no-hand-split-sql.yml."
+ignores:
+  # The scanners themselves, and the regular expression engine.
+  - sqlite/parser/**
+  - postgres/scanner/**
+  - postgres/frontend/functions/regex/**
+rule:
+  any:
+    - pattern: $SQL.split(';')
+    - pattern: $SQL.split(";")
+    - pattern: $SQL.split_inclusive(';')
+    - pattern: $SQL.split_terminator(';')
+    - pattern: $SQL.find(';')
+    - all:
+        - kind: match_arm
+        - has:
+            field: pattern
+            regex: ^b?';'
+    # Not in `c.is_whitespace() || c == ';'`, which steps over what is between two statements.
+    - all:
+        - any:
+            - pattern: $BYTE == b';'
+            - pattern: $CHAR == ';'
+        - not:
+            inside:
+              pattern: $LEFT || $RIGHT

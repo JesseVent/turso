@@ -3056,16 +3056,7 @@ mod tests {
         let io2: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
         let db2 = Database::open_file(io2, ":memory:", Arc::new(SqliteDialect))?;
         let conn2 = db2.connect(ConnectOpts::new(SessionRole::Superuser))?;
-        for stmt in dump_sql.split(';') {
-            let stmt = stmt.trim();
-            if stmt.is_empty() {
-                continue;
-            }
-            let upper = stmt.to_ascii_uppercase();
-            if upper.starts_with("CREATE") || upper.starts_with("INSERT") {
-                conn2.execute(stmt)?;
-            }
-        }
+        conn2.prepare_execute_batch(&dump_sql)?;
 
         let mut quotes = Vec::new();
         if let Some(mut rows) = conn2.query("SELECT quote(x) FROM t ORDER BY id;")? {

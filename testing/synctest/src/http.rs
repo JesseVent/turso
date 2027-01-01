@@ -76,6 +76,8 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
             .position(|w| w == b"\r\n")
             .ok_or_else(|| anyhow!("chunk has no size line"))?;
         let size_text = String::from_utf8_lossy(&data[..line_end]);
+        // This `;` starts the extensions of an HTTP chunk size.
+        // ast-grep-ignore: no-hand-split-sql
         let size_text = size_text.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16)
             .with_context(|| format!("bad chunk size `{size_text}`"))?;

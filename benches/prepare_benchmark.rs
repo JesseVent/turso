@@ -726,12 +726,10 @@ fn corpus_clickbench(bencher: Bencher, q: usize) {
     });
 }
 
-/// Run every `;`-separated statement of `schema`, then bench preparing `sql`.
+/// Run the statements of `schema`, then bench preparing `sql`.
 fn bench_corpus_query(bencher: Bencher, schema: &str, sql: &str) {
-    let (db, conn) = open_db();
-    for stmt in schema.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        execute(&db, &conn, stmt);
-    }
+    let (_db, conn) = open_db();
+    conn.prepare_execute_batch(schema).unwrap();
     // Fail fast on SQL that no longer compiles, and keep first-prepare
     // one-time lazy costs out of the measured samples.
     let _warmup = conn.prepare(sql).unwrap();

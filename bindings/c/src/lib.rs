@@ -1190,6 +1190,8 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         while p > 0 && (*(sql.add(p - 1).cast::<u8>())).is_ascii_whitespace() {
             p -= 1;
         }
+        // The parser found this `;`: it ended the statement that was just prepared.
+        // ast-grep-ignore: no-hand-split-sql
         if p > 0 && *(sql.add(p - 1).cast::<u8>()) == b';' {
             off = p;
         }
