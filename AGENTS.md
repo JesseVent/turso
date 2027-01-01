@@ -89,6 +89,20 @@ A release build takes several times longer than a debug build and doubles the si
   `divan_bench_single_call` macro from `macros/src/lib.rs`. The doc comments there say
   which one to use.
 
+## Skills by directory
+
+Before you change or review code in one of these directories, read the skills in `.claude/skills/`:
+
+| Code | Skills |
+|------|--------|
+| `core/mvcc/` | `mvcc`, `transaction-correctness`, `yield-injections` |
+| `core/storage/` | `async-io-model`, `transaction-correctness` |
+| `core/io/`, and a function that returns `IOResult` | `async-io-model` |
+| `core/cdc.rs`, `sync/` | `cdc`, `async-io-model` |
+| `testing/`, or a new test | `testing`; for a fuzzer failure, `differential-fuzzer` |
+
+For a corrupt database or a wrong result with no known cause, read `debugging`.
+
 ## Writing code and text
 
 - In comments, documentation, and PRs, use simple English (ASD-STE100 without the dictionary).
