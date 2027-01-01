@@ -10,10 +10,10 @@
 #   scripts/diff.sh "SELECT typeof(1), typeof(1.0), typeof(NULL);" "types"
 #
 # Both engines run in :memory: mode with list output (pipe-separated columns).
-# Prints PASS/FAIL with a diff on failure. Output is truncated to 20 lines per side.
+# Prints PASS and exits with 0, or prints FAIL with a diff and exits with 1.
+# Output is truncated to 20 lines per side.
 #
 # Quirks:
-#   - Always exits 0, even on FAIL. Check stdout for PASS/FAIL.
 #   - Error messages differ in format between sqlite3 and tursodb, so error
 #     cases will almost always show FAIL. Use this for comparing *results*, not errors.
 #   - sqlite3 gets .mode list via heredoc, which makes error messages say "line 2".
@@ -37,4 +37,5 @@ else
     if [ $(echo "$S" | wc -l) -gt 20 ] || [ $(echo "$T" | wc -l) -gt 20 ]; then
         echo "  (truncated)"
     fi
+    exit 1
 fi

@@ -18,9 +18,6 @@ scripts/diff.sh "SQL"   # runs the SQL in sqlite3 and in tursodb and prints PASS
 scripts/new-definitions.sh   # lists the functions and types that the branch adds or removes
 ```
 
-`scripts/diff.sh` exits with status 0 when it prints FAIL too. Read its output to see
-the result.
-
 A release build takes several times longer than a debug build and doubles the size of
 `target/`.
 
