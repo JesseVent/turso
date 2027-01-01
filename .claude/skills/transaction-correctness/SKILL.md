@@ -4,7 +4,7 @@ description: "Rules that keep commits durable and readers consistent in WAL mode
 ---
 # Transaction correctness
 
-Journal modes: `wal` (default; files `.db`, `.db-wal`) and `mvcc` (`.db-log`, see the mvcc skill). There is no `.db-shm`: the WAL index is in memory. With `--experimental-multiprocess-wal`, processes coordinate through a `.tshm` file.
+Journal modes: `wal` (default; files `.db`, `.db-wal`) and `mvcc` (`.db-log`, see the mvcc skill). There is no `.db-shm`: the WAL index is in memory. With `--experimental-multiprocess-wal`, processes coordinate through a memory-mapped `.db-tshm` file. Without the flag, a second process cannot open the database.
 
 ## WAL
 

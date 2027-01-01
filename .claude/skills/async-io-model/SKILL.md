@@ -19,14 +19,26 @@ pub type IOResultOr<T> = Result<IOResult<T>, Box<LimboError>>;
 
 A function returning `IOResult` is called repeatedly until it returns `Done`.
 
-To wait for several completions, add them to a `CompletionGroup` and yield the built completion. It finishes when all complete or one fails, can be nested, and can be cancelled with `group.cancel()`:
+To wait for several I/Os at once, start each one in a `CompletionGroup` and yield the built completion. It finishes when all complete or one fails, can be nested, and can be cancelled with `group.cancel()`. A completion joins the group before its I/O starts, because the I/O can finish at once; one that is already started cannot join.
+
+For pages, `read_page_into` does this. It makes the group on the first read that needs the disk, so the group stays `None` when all pages are in the cache:
 
 ```rust
-let mut group = CompletionGroup::new(|_| {});
-group.add(&completion1);
-group.add(&completion2);
-io_yield_one!(group.build());
+State::Start => {
+    // `group` and `pages` are kept outside this call: a read can yield first, to make
+    // room in the cache, and this state then runs again from its top.
+    for (slot, id) in self.pages.iter_mut().zip(ids) {
+        let (page, _) = return_if_io!(self.pager.read_page_into(id, Some(&mut self.group)));
+        *slot = Some(page);
+    }
+    self.state = State::Loaded; // before the yield
+    if let Some(group) = self.group.take() {
+        io_yield_one!(group.build());
+    }
+}
 ```
+
+When a later read returns an error, drain the reads already started (`io.drain_completions(group.completions())`) before you return it. For other I/O, pass the group to `start_in_group(group, completion, |c| ...)` (`core/io/completions.rs`), which also finishes the completion when the I/O fails to start.
 
 ## Macros
 
