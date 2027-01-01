@@ -43,7 +43,7 @@ sqltest run <PATHS>... [OPTIONS]
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
-| `--backend <NAME>` | | `rust` for `sqltest`, `tursopg-embedded` for `sqltest-pg` | Where the tests run: `rust` (only `sqltest`), `tursopg-embedded` (only `sqltest-pg`), `cli`, `js`, `tursopg`, or `postgres` (see [Backends](#backends)) |
+| `--backend <NAME>` | | `rust` for `sqltest`, `tursopg-embedded` for `sqltest-pg` | Where the tests run: `rust` and `rust-paused` (only `sqltest`), `tursopg-embedded` (only `sqltest-pg`), `cli`, `js`, `tursopg`, or `postgres` (see [Backends](#backends)) |
 | `--binary <PATH>` | | `tursodb` | Path to the tursodb CLI binary |
 | `--fail-fast` | | | Stop at the first failed test or error |
 | `--filter <PATTERN>` | `-f` | | Filter tests by name (glob pattern) |
@@ -57,6 +57,7 @@ sqltest run <PATHS>... [OPTIONS]
 | Backend | Runs the tests on |
 |---------|-------------------|
 | `rust` | The Turso Rust bindings, in the runner process |
+| `rust-paused` | As `rust`, on a disk in memory that never finishes a request at once. Each statement stops and starts again at each page it reads, as it can on io_uring |
 | `cli` | A `tursodb` (or `sqlite3`) process that `--binary` names |
 | `js` | The Turso JavaScript bindings, in a Node.js process |
 | `tursopg` | A `tursopg` server that `--binary` names. The runner starts one server for each test database. |

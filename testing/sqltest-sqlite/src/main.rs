@@ -28,7 +28,7 @@ impl Flavor for SqliteFlavor {
     }
 
     fn extra_backends(&self) -> &'static [&'static str] {
-        &["rust"]
+        &["rust", "rust-paused"]
     }
 
     fn default_backend(&self) -> &'static str {
@@ -79,10 +79,12 @@ impl Flavor for SqliteFlavor {
         name: &str,
         run: BackendRun<'_>,
     ) -> Option<Result<Vec<FileResult>, BackendError>> {
-        if name != "rust" {
+        if !self.extra_backends().contains(&name) {
             return None;
         }
-        let mut backend = RustBackend::new().with_mvcc(run.mvcc);
+        let mut backend = RustBackend::new()
+            .with_mvcc(run.mvcc)
+            .with_paused_disk(name == "rust-paused");
         if let Some(resolver) = run.resolver.clone() {
             backend = backend.with_default_db_resolver(resolver);
         }

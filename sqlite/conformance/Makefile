@@ -57,7 +57,7 @@ SQLITE_TESTS := sqlite-sqltests
 TURSO_TESTS := turso-sqltests
 SHARED_TESTS := ../../testing/shared-sqltests
 
-.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js build-js-bindings
+.PHONY: all build build-tursodb build-runner check run test run-examples install-sqlite test-sqlite convert clean run-js run-rust-paused build-js-bindings
 
 # Build everything
 all: build
@@ -119,6 +119,11 @@ run-cli: build
 # Run tests with Rust backend (native turso bindings)
 run-rust: build-runner
 	$(TEST_RUNNER) run $(SQLITE_TESTS) $(TURSO_TESTS) $(SHARED_TESTS) --backend rust $(MVCC_FLAG) $(ARGS)
+
+# Run tests with the Rust backend on a disk that never finishes a request at
+# once, so that each statement stops and starts again at each page it reads
+run-rust-paused: build-runner
+	$(TEST_RUNNER) run $(SQLITE_TESTS) $(TURSO_TESTS) $(SHARED_TESTS) --backend rust-paused $(MVCC_FLAG) $(ARGS)
 
 # Run tests with JavaScript backend (Node.js + @tursodatabase/database)
 run-js: build-runner build-js-bindings

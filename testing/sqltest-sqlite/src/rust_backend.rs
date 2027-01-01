@@ -1,3 +1,4 @@
+use crate::paused_io::PausedIo;
 use async_trait::async_trait;
 use query_result_oracle::{
     ChosenValue, ChosenValueCollation, ResultSet, Row as TypedRow, Value as TypedValue,
@@ -40,6 +41,8 @@ pub struct RustBackend {
     default_db_resolver: Option<Arc<dyn DefaultDatabaseResolver>>,
     /// Enable MVCC mode
     mvcc: bool,
+    /// Keep the databases of the tests on a disk that never finishes a request at once
+    paused: bool,
 }
 
 impl RustBackend {
@@ -47,6 +50,7 @@ impl RustBackend {
         Self {
             default_db_resolver: None,
             mvcc: false,
+            paused: false,
         }
     }
 
@@ -59,6 +63,13 @@ impl RustBackend {
     /// Enable MVCC mode (experimental journal mode)
     pub fn with_mvcc(mut self, mvcc: bool) -> Self {
         self.mvcc = mvcc;
+        self
+    }
+
+    /// Keep the databases of the tests on a [`PausedIo`]. The databases that
+    /// the tests read from a path stay on the normal disk.
+    pub fn with_paused_disk(mut self, paused: bool) -> Self {
+        self.paused = paused;
         self
     }
 }
@@ -124,7 +135,16 @@ impl SqlBackend for RustBackend {
         };
 
         // Create the database using the Turso builder
-        let db = apply_turso_experimental_features(Builder::new_local(&db_path))
+        let mut builder = apply_turso_experimental_features(Builder::new_local(&db_path));
+        if self.paused
+            && matches!(
+                config.location,
+                DatabaseLocation::Memory | DatabaseLocation::TempFile
+            )
+        {
+            builder = builder.with_io_impl(Arc::new(PausedIo::new()));
+        }
+        let db = builder
             .build()
             .await
             .map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
